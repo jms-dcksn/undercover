@@ -8,6 +8,11 @@ export default defineConfig({
   use: { baseURL: "http://localhost:5174" },
   webServer: [
     {
+      command: "uv run -m e2e.service",
+      url: "http://127.0.0.1:8003/health",
+      reuseExistingServer: false,
+    },
+    {
       command: "uv run -m e2e.server",
       url: "http://127.0.0.1:8010/api/health",
       reuseExistingServer: false,

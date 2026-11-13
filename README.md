@@ -12,9 +12,9 @@ _If you're looking at this in VS Code or Cursor, right-click `README.md` in the 
 
 ## Run this fork
 
-The pilot uses local Postgres. After `uv sync` and `npm install`, run `npm start` to launch storage, the backend and the dashboard. Press Ctrl+C to stop them together. The database launcher configures `.env` and seeds the 25 claims; add your `OPENROUTER_API_KEY` for real agent runs. Open `http://localhost:5173`.
+The durable build uses Supabase Postgres for business records and checkpoints. After `uv sync` and `npm install`, set the session pooler `DATABASE_URL` in `.env`, run `npm run db:init`, `npm run db:seed` and `npm run db:checkpoints`, then `npm start`. Open `http://localhost:5173`. Ctrl+C stops the backend, agent service and dashboard; saved work survives.
 
-Run `npm run check` while Postgres is running. Development data persists in the ignored `.local/postgres` directory; tests use a separate database. See [docs/STATUS.md](docs/STATUS.md) for setup and limitations.
+`npm run check` uses temporary SQLite databases and stub models, with no `.env` or Postgres server required. See [docs/STATUS.md](docs/STATUS.md) for setup and recovery details.
 
 To start over, stop the app, keep Postgres running and use `npm run db:rebuild` to delete application data and reload the 25 claims. Restart the app, then use `npm run claims:run` to process waiting claims sequentially with your configured model. Real agent runs may incur API charges.
 

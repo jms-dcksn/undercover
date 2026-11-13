@@ -5,9 +5,10 @@ from pathlib import Path
 from uuid import UUID
 
 from fastapi import HTTPException
-from psycopg.types.json import Jsonb
+from sqlalchemy import select
 
-from backend.db import Connection, connect
+from backend import tables as t
+from backend.db import Connection, connect, insert_missing
 from backend.models import (
     DocumentSection,
     SectionInput,
@@ -15,7 +16,7 @@ from backend.models import (
     SectionRead,
     SectionReference,
 )
-from backend.records import active_run, required
+from backend.records import active_run, lock_claim, required
 
 
 def split_sections(document: str, text: str) -> list[DocumentSection]:
@@ -43,50 +44,49 @@ def split_sections(document: str, text: str) -> list[DocumentSection]:
 
 
 def load(connection: Connection, data: Path) -> None:
-    """Read only the explicit wording/manual allowlist and backend instructions."""
+    """Read only the wording/manual allowlist and backend instructions."""
     for document, filename in (
         ("wording", "policy_wording.md"),
         ("manual", "claims_manual.md"),
     ):
         sections = split_sections(document, (data / filename).read_text())
         for section in sections:
-            connection.execute(
-                "INSERT INTO document_sections "
-                "(document, version, section, heading, text) "
-                "VALUES (%s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
-                (
-                    section.document,
-                    section.version,
-                    section.section,
-                    section.heading,
-                    section.text,
-                ),
-            )
-        connection.execute(
-            "INSERT INTO settings VALUES (%s, %s) ON CONFLICT (key) "
-            "DO UPDATE SET payload = EXCLUDED.payload",
-            (f"{document}_version", Jsonb({"version": sections[0].version})),
+            insert_missing(connection, t.document_sections, section.model_dump())
+        save_setting(
+            connection, f"{document}_version", {"version": sections[0].version}
         )
     for key, filename in (
         ("instructions", "instructions.md"),
         ("queue_instructions", "queue_instructions.md"),
     ):
-        connection.execute(
-            "INSERT INTO settings VALUES (%s, %s) ON CONFLICT (key) "
-            "DO UPDATE SET payload = EXCLUDED.payload",
-            (key, Jsonb({"text": Path(__file__).with_name(filename).read_text()})),
+        save_setting(
+            connection, key, {"text": Path(__file__).with_name(filename).read_text()}
         )
 
 
+def save_setting(connection: Connection, key: str, value: dict) -> None:
+    insert_missing(connection, t.settings, {"key": key, "payload": value})
+    connection.execute(
+        t.settings.update().where(t.settings.c.key == key).values(payload=value)
+    )
+
+
+def current_sections():
+    return select(t.document_sections).join(
+        t.settings,
+        (t.settings.c.key == t.document_sections.c.document + "_version")
+        & (
+            t.settings.c.payload["version"].as_string() == t.document_sections.c.version
+        ),
+    )
+
+
 def headings(document: str) -> list[SectionReference]:
-    """List the current version's headings without document bodies."""
     with connect() as connection:
         rows = connection.execute(
-            "SELECT d.* FROM document_sections d JOIN settings s "
-            "ON s.key = d.document || '_version' "
-            "AND s.payload->>'version' = d.version "
-            "WHERE document = %s ORDER BY section",
-            (document,),
+            current_sections()
+            .where(t.document_sections.c.document == document)
+            .order_by(t.document_sections.c.section)
         ).fetchall()
         if not rows:
             raise HTTPException(404, "Document not found.")
@@ -94,16 +94,14 @@ def headings(document: str) -> list[SectionReference]:
 
 
 def search(query: str) -> list[SectionMatch]:
-    """Search current sections with bounded snippets and an explicit empty list."""
     terms = query.lower().split()
     if not terms:
         return []
     with connect() as connection:
         rows = connection.execute(
-            "SELECT d.* FROM document_sections d JOIN settings s "
-            "ON s.key = d.document || '_version' "
-            "AND s.payload->>'version' = d.version "
-            "ORDER BY document, section"
+            current_sections().order_by(
+                t.document_sections.c.document, t.document_sections.c.section
+            )
         ).fetchall()
     matches = []
     for row in rows:
@@ -119,55 +117,34 @@ def search(query: str) -> list[SectionMatch]:
 
 
 def read(claim_id: str, run_id: UUID, request: SectionInput) -> SectionRead:
-    """Record the exact section returned to an active scoped claim worker."""
     with connect() as connection:
-        required(
-            connection.execute(
-                "SELECT id FROM claims WHERE id = %s FOR UPDATE", (claim_id,)
-            ).fetchone(),
-            "Claim",
-        )
+        lock_claim(connection, claim_id)
         active_run(connection, claim_id, run_id)
         section = required(
             connection.execute(
-                "SELECT d.* FROM document_sections d JOIN settings s "
-                "ON s.key = d.document || '_version' "
-                "AND s.payload->>'version' = d.version "
-                "WHERE document = %s AND section = %s",
-                (request.document, request.section),
+                current_sections().where(
+                    t.document_sections.c.document == request.document,
+                    t.document_sections.c.section == request.section,
+                )
             ).fetchone(),
             "Section",
         )
         row = connection.execute(
-            "INSERT INTO section_reads "
-            "(claim_id, run_id, document, version, section, heading, text) "
-            "VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING *",
-            (
-                claim_id,
-                run_id,
-                section["document"],
-                section["version"],
-                section["section"],
-                section["heading"],
-                section["text"],
-            ),
+            t.section_reads.insert()
+            .values(claim_id=claim_id, run_id=run_id, **section)
+            .returning(t.section_reads)
         ).fetchone()
         return SectionRead.model_validate(row)
 
 
 def reads(claim_id: str) -> list[SectionRead]:
-    """Read only the evidence retrieved for this claim and its attempts."""
     with connect() as connection:
-        required(
-            connection.execute(
-                "SELECT id FROM claims WHERE id = %s", (claim_id,)
-            ).fetchone(),
-            "Claim",
-        )
+        lock_claim(connection, claim_id)
         return [
             SectionRead.model_validate(row)
             for row in connection.execute(
-                "SELECT * FROM section_reads WHERE claim_id = %s ORDER BY id",
-                (claim_id,),
+                select(t.section_reads)
+                .where(t.section_reads.c.claim_id == claim_id)
+                .order_by(t.section_reads.c.id)
             ).fetchall()
         ]

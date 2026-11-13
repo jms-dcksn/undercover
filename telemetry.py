@@ -5,14 +5,11 @@ from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from functools import cache
 
-from dotenv import load_dotenv
 from langfuse import Langfuse, LangfuseSpan, propagate_attributes
 from langfuse.langchain import CallbackHandler
 from langfuse.types import MaskOtelSpansParams, MaskOtelSpansResult, OtelSpanPatch
 from opentelemetry import context, trace
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
-
-load_dotenv()
 
 SAFE_ATTRIBUTES = {
     "session.id",

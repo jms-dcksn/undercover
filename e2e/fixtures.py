@@ -1,9 +1,8 @@
 """Synthetic browser-test claims, unrelated to the evaluation answer key."""
 
-from psycopg.types.json import Jsonb
-
+from backend import tables as t
 from backend.db import connect
-from backend.manage import insert_records, seed
+from backend.manage import initialize_test, insert_records, seed
 
 SCENARIOS = {
     "HARNESS-RETRY": ("approve", "100.00"),
@@ -22,17 +21,7 @@ SCENARIOS = {
 
 def prepare() -> None:
     """Reset only the application schema in an explicitly marked test database."""
-    with connect() as connection:
-        purpose = connection.execute(
-            "SELECT payload FROM settings WHERE key = 'purpose'"
-        ).fetchone()
-        if purpose != {"payload": {"value": "test"}}:
-            raise RuntimeError("Run uv run -m backend.manage init-test first.")
-        connection.execute(
-            "TRUNCATE customers, plans, policies, handlers, claims, runs, "
-            "decisions, sign_offs, payments, activity RESTART IDENTITY CASCADE"
-        )
-        connection.execute("DELETE FROM settings WHERE key != 'purpose'")
+    initialize_test()
     seed()
     with connect() as connection:
         insert_records(
@@ -103,7 +92,10 @@ def prepare() -> None:
                 ],
             }
             connection.execute(
-                "INSERT INTO claims (id, customer_id, policy_id, payload) "
-                "VALUES (%s, 'CUS-E2E', 'POL-E2E', %s)",
-                (claim_id, Jsonb(claim)),
+                t.claims.insert().values(
+                    id=claim_id,
+                    customer_id="CUS-E2E",
+                    policy_id="POL-E2E",
+                    payload=claim,
+                )
             )

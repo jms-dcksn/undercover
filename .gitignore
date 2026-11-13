@@ -73,3 +73,7 @@ labs/*_desk/
 *.swp
 .DS_Store
 Thumbs.db
+
+# Offline app and checkpoint stores
+*.sqlite
+*.sqlite-*

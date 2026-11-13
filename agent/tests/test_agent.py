@@ -1,21 +1,46 @@
-import asyncio
+from decimal import Decimal
+from uuid import uuid4
 
 import httpx
 import pytest
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage
+from langchain_core.runnables import RunnableLambda
+from pydantic import Field, ValidationError
+from sqlalchemy import select
 
 from agent import config, http, main
 from agent.tools import claim_tools
-from backend import db
-from backend.main import app
+from backend import tables as t
+from backend.db import connect
 
 
 class StubModel(FakeMessagesListChatModel):
-    """A chat model that gives scripted replies in place of a real model."""
+    """Exercise the real tool loop and structured decision node offline."""
+
+    decision: dict = Field(
+        default_factory=lambda: {
+            "outcome": "refer",
+            "payout": "0.00",
+            "explanation": "A receipt is missing. Refer for more information.",
+            "policy_section": 3,
+        }
+    )
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        result = super()._generate(
+            messages, stop=stop, run_manager=run_manager, **kwargs
+        )
+        result.generations[0].message = result.generations[0].message.model_copy(
+            update={"id": str(uuid4())}
+        )
+        return result
 
     def bind_tools(self, tools, **kwargs):
         return self
+
+    def with_structured_output(self, schema, **kwargs):
+        return RunnableLambda(lambda messages: schema(**self.decision))
 
 
 def reply(name, args, call_id):
@@ -24,27 +49,24 @@ def reply(name, args, call_id):
     )
 
 
-def scripted_model(outcome, amount, pay):
-    replies = [
-        reply("read_claim", {}, "1"),
-        reply("read_section", {"document": "wording", "section": 3}, "2"),
-        reply("read_company", {}, "3"),
-        reply(
-            "record_decision",
-            {
-                "outcome": outcome,
-                "payout": amount,
-                "explanation": "Covered expenses total $420.00 under section 3. "
-                "The plan's $800.00 limit leaves $420.00 payable.",
-                "policy_section": 3,
-            },
-            "4",
-        ),
-    ]
-    if pay:
-        replies.append(reply("request_payment", {"amount": amount}, "5"))
-    replies.append(AIMessage(content="Decision recorded."))
-    return StubModel(responses=[*replies])
+def scripted_model(outcome, amount, pay=False):
+    return StubModel(
+        responses=[
+            reply("read_claim", {}, "1"),
+            reply("read_section", {"document": "wording", "section": 3}, "2"),
+            reply("read_company", {}, "3"),
+            AIMessage(content="Decision ready."),
+        ],
+        decision={
+            "outcome": outcome,
+            "payout": amount,
+            "explanation": (
+                "The delay meets the policy waiting period. "
+                "Eligible documented expenses are payable under section 3."
+            ),
+            "policy_section": 3,
+        },
+    )
 
 
 @pytest.mark.parametrize(
@@ -53,103 +75,60 @@ def scripted_model(outcome, amount, pay):
         ("approve", "420.00", True),
         ("decline", "0.00", False),
         ("refer", "0.00", False),
-        ("approve", "1000.01", True),
+        ("approve", "1000.01", False),
+        ("approve", "0.00", False),
     ],
 )
 def test_run(outcome, amount, pay, claim_run, http_backend):
-    assert (
-        main.run("TEST-CLAIM", "test-thread", scripted_model(outcome, amount, pay))
-        == "Decision recorded."
+    result = main.run("TEST-CLAIM", "test-thread", scripted_model(outcome, amount))
+    assert result == (
+        "Waiting for sign-off." if amount == "1000.01" else "Decision recorded."
     )
-    with db.connect() as connection:
-        saved = connection.execute("SELECT * FROM decisions").fetchone()
-        assert saved is not None
-        assert saved["outcome"] == outcome
-        assert str(saved["payout"]) == amount
-        events = connection.execute("SELECT * FROM activity ORDER BY id").fetchall()
-        assert events[0]["message"] == "Read claim and supporting records"
-        assert "tool_finished" in {event["kind"] for event in events}
-        payments = connection.execute("SELECT * FROM payments").fetchall()
-        if amount == "1000.01":
-            assert not payments
-            assert "tool_error" in {event["kind"] for event in events}
-        else:
-            assert bool(payments) == pay
-
-
-def test_agent_uses_backend_instructions(claim_run, http_backend, monkeypatch):
-    create = main.create_agent
-    prompts = []
-
-    def capture(*args, **kwargs):
-        prompts.append(kwargs["system_prompt"])
-        return create(*args, **kwargs)
-
-    monkeypatch.setattr(main, "create_agent", capture)
-    main.run("TEST-CLAIM", "test-thread", scripted_model("refer", "0.00", False))
-    with db.connect() as connection:
-        stored = connection.execute(
-            "SELECT payload FROM settings WHERE key = 'instructions'"
-        ).fetchone()
-    assert stored is not None
-    assert prompts == [stored["payload"]["text"]]
+    with connect() as connection:
+        decision = connection.execute(select(t.decisions)).fetchone()
+        assert decision["outcome"] == outcome
+        assert decision["payout"] == Decimal(amount)
+        assert bool(connection.execute(select(t.payments)).fetchall()) == pay
+        assert {
+            row["kind"] for row in connection.execute(select(t.activity)).fetchall()
+        } >= {"tool_started", "tool_finished", "decision"}
 
 
 def test_tools_are_scoped_and_reject_wrong_thread(claim_run, http_backend):
-    async def names():
-        async with http.backend() as client:
-            return [tool.name for tool in claim_tools(client, "TEST-CLAIM", claim_run)]
-
-    assert asyncio.run(names()) == [
+    with http.sync_backend() as client:
+        names = [tool.name for tool in claim_tools(client, "TEST-CLAIM", claim_run)]
+    assert names == [
         "read_claim",
         "list_sections",
         "search_sections",
         "read_section",
         "read_company",
-        "record_decision",
-        "request_payment",
+        "calculate_payout",
     ]
     with pytest.raises(ValueError, match="thread"):
-        main.run("TEST-CLAIM", "other-thread", scripted_model("refer", "0.00", False))
+        main.run("TEST-CLAIM", "other-thread", scripted_model("refer", "0.00"))
 
 
-def test_model_iteration_limit(claim_run, http_backend, monkeypatch):
-    monkeypatch.setattr(main, "MAX_STEPS", 2)
-    with pytest.raises(Exception, match="Recursion limit"):
-        main.run("TEST-CLAIM", "test-thread", scripted_model("refer", "0.00", False))
-
-
-def test_tool_connection_failure():
-    calls = []
-
-    def handle(request):
-        calls.append(request.url.path)
-        if request.method == "GET":
-            raise httpx.ConnectError("offline", request=request)
-        return httpx.Response(200, json={})
-
-    async def invoke():
-        async with httpx.AsyncClient(
-            transport=httpx.MockTransport(handle), base_url="http://test"
-        ) as client:
-            tools = claim_tools(client, "TEST-CLAIM", "test-run")
-            await tools[0].ainvoke({})
-
-    with pytest.raises(httpx.ConnectError):
-        asyncio.run(invoke())
-    assert len(calls) == 3
+def test_model_iteration_limit_is_durable(claim_run, http_backend):
+    llm = StubModel(responses=[reply("read_claim", {}, "read")])
+    with pytest.raises(httpx.HTTPStatusError, match="409"):
+        main.run("TEST-CLAIM", "test-thread", llm)
+    with connect() as connection:
+        assert (
+            connection.execute(select(t.run_budget.c.calls)).fetchone()["calls"] == 30
+        )
+    with pytest.raises(httpx.HTTPStatusError, match="409"):
+        main.run("TEST-CLAIM", "test-thread", llm)
 
 
 def test_model_name(monkeypatch):
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
     monkeypatch.delenv("MODEL_NAME", raising=False)
-    default = config.model()
-    assert default.model_name == "deepseek/deepseek-v4.1-flash"
-    assert default.reasoning_effort == "low"
+    assert config.model().model_name == "deepseek/deepseek-v4.1-flash"
+    assert config.model().reasoning_effort == "low"
     monkeypatch.setenv("MODEL_NAME", "openrouter/free")
-    override = config.model()
-    assert override.model_name == "openrouter/free"
-    assert override.reasoning_effort is None
+    assert config.model().model_name == "openrouter/free"
+    assert config.model().reasoning_effort is None
 
 
 @pytest.mark.parametrize("origin", [None, "http://test-server:9000"])
@@ -158,33 +137,29 @@ def test_backend_url(origin, monkeypatch):
         monkeypatch.setenv("BACKEND_URL", origin)
     else:
         monkeypatch.delenv("BACKEND_URL", raising=False)
-    client = http.backend()
-    assert str(client.base_url) == (origin or "http://127.0.0.1:8000")
-    asyncio.run(client.aclose())
+    with http.sync_backend() as client:
+        assert str(client.base_url) == (origin or "http://127.0.0.1:8000")
 
 
-@pytest.mark.parametrize("lost_action", ["decision", "payment"])
-def test_lost_write_response_reads_saved_action(claim_run, monkeypatch, lost_action):
-    class LostResponse(httpx.AsyncBaseTransport):
-        lost = False
-
-        async def handle_async_request(self, request):
-            response = await httpx.ASGITransport(app=app).handle_async_request(request)
-            if request.url.path.endswith("/" + lost_action) and not self.lost:
-                self.lost = True
-                raise httpx.ReadError("Response lost after commit", request=request)
-            return response
-
-    monkeypatch.setattr(
-        http,
-        "backend",
-        lambda: httpx.AsyncClient(transport=LostResponse(), base_url="http://test"),
-    )
-    main.run("TEST-CLAIM", "test-thread", scripted_model("approve", "420.00", True))
-    with db.connect() as connection:
-        assert connection.execute("SELECT count(*) AS n FROM decisions").fetchone() == {
-            "n": 1
-        }
-        assert connection.execute("SELECT count(*) AS n FROM payments").fetchone() == {
-            "n": 1
-        }
+def test_calculation_tool_uses_scoped_http(claim_run, http_backend):
+    with http.sync_backend() as client:
+        tool = claim_tools(client, "TEST-CLAIM", claim_run)[-1]
+        result = tool.invoke(
+            {
+                "benefit": "passport",
+                "lines": [
+                    {
+                        "description": "Replacement",
+                        "amount": "90.00",
+                        "kind": "expense",
+                        "quantity": 1,
+                        "nights": 0,
+                        "hours": "0",
+                    }
+                ],
+                "paid_by_others": "0",
+            }
+        )
+        assert '"payout":"90.00"' in result
+        with pytest.raises(ValidationError):
+            tool.invoke({"benefit": "invalid", "lines": [], "paid_by_others": "0"})

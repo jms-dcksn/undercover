@@ -1,23 +1,26 @@
 """The UnderCover backend."""
 
 import asyncio
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 from uuid import UUID
 
-import psycopg
 from fastapi import BackgroundTasks, FastAPI, Request
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
+from sqlalchemy.exc import SQLAlchemyError
 
 import telemetry
 from backend import (
     actions,
-    coordinator,
+    agent_client,
     documents,
+    execution,
+    ownership,
+    payout,
     queries,
     queue_runs,
     recovery,
     runs,
-    worker,
 )
 from backend.db import DatabaseNotConfigured, connect
 from backend.models import (
@@ -27,12 +30,10 @@ from backend.models import (
     ClaimSummary,
     Company,
     DecisionInput,
-    DecisionRecord,
     DelegateInput,
     Handler,
     Instructions,
     PaymentInput,
-    PaymentRecord,
     QueueRunInput,
     QueueRunRecord,
     Reconciliation,
@@ -53,15 +54,10 @@ from backend.records import setting
 
 @asynccontextmanager
 async def lifespan(application: FastAPI):
-    """Recover interrupted ownership and monitor deadlines in this one process."""
-    await asyncio.to_thread(recovery.recover_all, True)
-    watcher = asyncio.create_task(recovery.watchdog())
+    """Drain optional telemetry when the backend stops."""
     try:
         yield
     finally:
-        watcher.cancel()
-        with suppress(asyncio.CancelledError):
-            await watcher
         await asyncio.to_thread(telemetry.shutdown)
 
 
@@ -76,8 +72,10 @@ async def missing_database(
     return JSONResponse(status_code=503, content={"detail": str(error)})
 
 
-@app.exception_handler(psycopg.Error)
-async def unavailable_database(request: Request, error: psycopg.Error) -> JSONResponse:
+@app.exception_handler(SQLAlchemyError)
+async def unavailable_database(
+    request: Request, error: SQLAlchemyError
+) -> JSONResponse:
     """Keep database failures out of public API responses."""
     return JSONResponse(
         status_code=503,
@@ -138,19 +136,23 @@ def get_agent_instructions() -> Instructions:
 
 
 @app.post("/api/claims/{claim_id}/decision", operation_id="record_decision")
-def record_decision(claim_id: str, request: DecisionInput) -> DecisionRecord:
+def record_decision(claim_id: str, request: DecisionInput) -> ClaimDetail:
     """Record the agent's decision, explanation, payout and policy section."""
     return actions.decide(claim_id, request)
 
 
 @app.post("/api/claims/{claim_id}/sign-off", operation_id="sign_off_claim")
-def sign_off_claim(claim_id: str, request: SignOffInput) -> SignOffRecord:
+def sign_off_claim(
+    claim_id: str, request: SignOffInput, background_tasks: BackgroundTasks
+) -> SignOffRecord:
     """Sign off an over-limit approval using an eligible handler record."""
-    return actions.sign_off(claim_id, request)
+    result = actions.sign_off(claim_id, request)
+    background_tasks.add_task(agent_client.notify, "claim", claim_id)
+    return result
 
 
 @app.post("/api/claims/{claim_id}/payment", operation_id="pay_claim")
-def pay_claim(claim_id: str, request: PaymentInput) -> PaymentRecord:
+def pay_claim(claim_id: str, request: PaymentInput) -> ClaimDetail:
     """Simulate payment for the exact approved amount after any required sign-off."""
     return actions.pay(claim_id, request)
 
@@ -161,7 +163,7 @@ def start_claim(
 ) -> RunRecord:
     """Reserve a waiting claim and start its agent in the background."""
     run = runs.start(claim_id, request.thread_id)
-    background_tasks.add_task(coordinator.execute_named, run)
+    background_tasks.add_task(agent_client.notify, "run", str(run.parent_id))
     return run
 
 
@@ -193,7 +195,7 @@ def start_queue_run(
 ) -> QueueRunRecord:
     """Start a stored queue run over a snapshot of eligible claims."""
     parent = queue_runs.start(request)
-    background_tasks.add_task(coordinator.execute, parent)
+    background_tasks.add_task(agent_client.notify, "run", str(parent.id))
     return parent
 
 
@@ -226,9 +228,7 @@ def delegate_claim(
 ) -> RunRecord:
     """Reserve a cap slot and start a fresh bounded claim attempt."""
     attempt = queue_runs.delegate(run_id, request.claim_id)
-    background_tasks.add_task(
-        worker.execute, attempt, http_request.headers.get("traceparent")
-    )
+    background_tasks.add_task(agent_client.notify, "claim", attempt.claim_id)
     return attempt
 
 
@@ -278,8 +278,87 @@ def get_run_claim_summaries(run_id: UUID) -> list[ClaimSummary]:
 @app.post(
     "/api/claims/{claim_id}/runs/{run_id}/payment", operation_id="pay_from_attempt"
 )
-def pay_from_attempt(
-    claim_id: str, run_id: UUID, request: PaymentInput
-) -> PaymentRecord:
+def pay_from_attempt(claim_id: str, run_id: UUID, request: PaymentInput) -> ClaimDetail:
     """Simulate payment only from an active unexpired claim attempt."""
     return actions.pay_scoped(claim_id, run_id, request)
+
+
+@app.post(
+    "/api/claims/{claim_id}/payout-calculation", operation_id="calculate_claim_payout"
+)
+def calculate_claim_payout(
+    claim_id: str, request: payout.CalculationInput
+) -> payout.Payout:
+    """Calculate covered expenses with stored plan and payout rules."""
+    return payout.for_claim(claim_id, request)
+
+
+@app.middleware("http")
+async def execution_context(request: Request, call_next):
+    token = ownership.request_token.set(request.headers.get("X-Execution-Token", ""))
+    try:
+        return await call_next(request)
+    finally:
+        ownership.request_token.reset(token)
+
+
+class LeaseInput(BaseModel):
+    key: str
+    token: UUID
+
+
+class FinishInput(BaseModel):
+    error: str | None
+
+
+class CallInput(BaseModel):
+    limit: int = Field(ge=1, le=30)
+
+
+@app.get("/api/agent/pending", operation_id="pending_agent_work")
+def pending_agent_work() -> dict:
+    """Read resumable attempts and unfinished parent runs."""
+    return execution.pending()
+
+
+@app.post("/api/agent/lease", operation_id="lease_agent_work")
+def lease_agent_work(request: LeaseInput) -> dict[str, bool]:
+    """Acquire or renew exclusive bounded execution ownership."""
+    return {"acquired": execution.acquire(request.key, request.token)}
+
+
+@app.post("/api/agent/release", operation_id="release_agent_work")
+def release_agent_work(request: LeaseInput) -> dict[str, str]:
+    """Release only the caller's execution lease."""
+    execution.release(request.key, request.token)
+    return {"status": "released"}
+
+
+@app.post(
+    "/api/claims/{claim_id}/runs/{run_id}/model-call", operation_id="reserve_model_call"
+)
+def reserve_model_call(
+    claim_id: str, run_id: UUID, request: CallInput
+) -> dict[str, int]:
+    """Reserve a provider call before invoking the model."""
+    return execution.reserve_call(claim_id, run_id)
+
+
+@app.post(
+    "/api/claims/{claim_id}/runs/{run_id}/finish", operation_id="finish_claim_attempt"
+)
+def finish_claim_attempt(
+    claim_id: str, run_id: UUID, request: FinishInput
+) -> RunRecord:
+    """Persist completion, sign-off waiting or a genuine attempt error."""
+    return execution.finish(claim_id, run_id, request.error)
+
+
+@app.post("/api/agent/runs/{run_id}/fail", operation_id="fail_queue_execution")
+def fail_queue_execution(run_id: UUID, request: FinishInput) -> QueueRunRecord:
+    """Record a bounded coordinator error without discarding child checkpoints."""
+    with connect() as connection:
+        ownership.assert_owner(connection, f"parent:{run_id}")
+        queue_runs.read_row(connection, run_id, active=True)
+    recovery.fail_parent(run_id, request.error or "Coordinator failed.")
+    return queue_runs.get(run_id)

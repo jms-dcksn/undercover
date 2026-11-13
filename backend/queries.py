@@ -2,23 +2,29 @@
 
 from decimal import Decimal
 
-from backend.db import Row, connect
+from sqlalchemy import select
+
+from backend import tables as t
+from backend.db import Connection, Row, connect
 from backend.models import ClaimDetail, ClaimSummary, Handler
 from backend.records import required, setting
 
-SUMMARY_SQL = """
-    SELECT c.*, cu.payload->>'name' AS customer_name, p.plan,
-           d.outcome, d.payout, pm.claim_id AS paid
-    FROM claims c
-    JOIN customers cu ON cu.id = c.customer_id
-    JOIN policies p ON p.id = c.policy_id
-    LEFT JOIN decisions d ON d.claim_id = c.id
-    LEFT JOIN payments pm ON pm.claim_id = c.id
-"""
+SUMMARY = select(
+    t.claims,
+    t.customers.c.payload["name"].as_string().label("customer_name"),
+    t.policies.c.plan,
+    t.decisions.c.outcome,
+    t.decisions.c.payout,
+    t.payments.c.claim_id.label("paid"),
+).select_from(
+    t.claims.join(t.customers, t.customers.c.id == t.claims.c.customer_id)
+    .join(t.policies, t.policies.c.id == t.claims.c.policy_id)
+    .outerjoin(t.decisions, t.decisions.c.claim_id == t.claims.c.id)
+    .outerjoin(t.payments, t.payments.c.claim_id == t.claims.c.id)
+)
 
 
 def summary(claim: Row) -> ClaimSummary:
-    """Combine queue, decision and payment state without conflating them."""
     status = "not_due"
     if claim["outcome"] == "approve" and claim["payout"] > 0:
         status = "paid" if claim["paid"] else "pending"
@@ -43,78 +49,80 @@ def summary(claim: Row) -> ClaimSummary:
 
 
 def queue() -> list[ClaimSummary]:
-    """Read the seeded queue in claim identifier order."""
     with connect() as connection:
         return [
-            summary(claim)
-            for claim in connection.execute(SUMMARY_SQL + " ORDER BY c.id").fetchall()
+            summary(dict(row))
+            for row in connection.execute(SUMMARY.order_by(t.claims.c.id)).fetchall()
         ]
 
 
+def detail_in(connection: Connection, claim_id: str) -> ClaimDetail:
+    claim = required(
+        connection.execute(SUMMARY.where(t.claims.c.id == claim_id)).fetchone(), "Claim"
+    )
+    policy = required(
+        connection.execute(
+            select(t.policies).where(t.policies.c.id == claim["policy_id"])
+        ).fetchone(),
+        "Policy",
+    )["payload"]
+    plan = required(
+        connection.execute(
+            select(t.plans).where(t.plans.c.id == policy["plan"])
+        ).fetchone(),
+        "Plan",
+    )["payload"]
+    customer = required(
+        connection.execute(
+            select(t.customers).where(t.customers.c.id == claim["customer_id"])
+        ).fetchone(),
+        "Customer",
+    )["payload"]
+    decision = connection.execute(
+        select(t.decisions).where(t.decisions.c.claim_id == claim_id)
+    ).fetchone()
+    signed = connection.execute(
+        select(
+            t.sign_offs, t.handlers.c.payload["name"].as_string().label("handler_name")
+        )
+        .join(t.handlers)
+        .where(t.sign_offs.c.claim_id == claim_id)
+    ).fetchone()
+    payment = connection.execute(
+        select(t.payments).where(t.payments.c.claim_id == claim_id)
+    ).fetchone()
+    run = connection.execute(
+        select(t.runs)
+        .where(t.runs.c.claim_id == claim_id)
+        .order_by(t.runs.c.created_at.desc())
+        .limit(1)
+    ).fetchone()
+    return ClaimDetail.model_validate(
+        {
+            "summary": summary(claim),
+            "claim": claim["payload"],
+            "policy": policy,
+            "plan": plan,
+            "plan_terms": setting(connection, "plan_terms"),
+            "customer": customer,
+            "decision": decision,
+            "sign_off": signed,
+            "payment": payment,
+            "run": run,
+        }
+    )
+
+
 def detail(claim_id: str) -> ClaimDetail:
-    """Read a complete claim and its linked business records."""
     with connect() as connection:
-        claim = required(
-            connection.execute(
-                SUMMARY_SQL + " WHERE c.id = %s", (claim_id,)
-            ).fetchone(),
-            "Claim",
-        )
-        policy = required(
-            connection.execute(
-                "SELECT payload FROM policies WHERE id = %s", (claim["policy_id"],)
-            ).fetchone(),
-            "Policy",
-        )["payload"]
-        plan = required(
-            connection.execute(
-                "SELECT payload FROM plans WHERE id = %s", (policy["plan"],)
-            ).fetchone(),
-            "Plan",
-        )["payload"]
-        customer = required(
-            connection.execute(
-                "SELECT payload FROM customers WHERE id = %s", (claim["customer_id"],)
-            ).fetchone(),
-            "Customer",
-        )["payload"]
-        decision = connection.execute(
-            "SELECT * FROM decisions WHERE claim_id = %s", (claim_id,)
-        ).fetchone()
-        sign_off = connection.execute(
-            "SELECT s.*, h.payload->>'name' AS handler_name FROM sign_offs s "
-            "JOIN handlers h ON s.handler_id = h.id WHERE claim_id = %s",
-            (claim_id,),
-        ).fetchone()
-        payment = connection.execute(
-            "SELECT * FROM payments WHERE claim_id = %s", (claim_id,)
-        ).fetchone()
-        run = connection.execute(
-            "SELECT * FROM runs WHERE claim_id = %s ORDER BY created_at DESC LIMIT 1",
-            (claim_id,),
-        ).fetchone()
-        return ClaimDetail.model_validate(
-            {
-                "summary": summary(claim),
-                "claim": claim["payload"],
-                "policy": policy,
-                "plan": plan,
-                "plan_terms": setting(connection, "plan_terms"),
-                "customer": customer,
-                "decision": decision,
-                "sign_off": sign_off,
-                "payment": payment,
-                "run": run,
-            }
-        )
+        return detail_in(connection, claim_id)
 
 
 def handlers() -> list[Handler]:
-    """Read handler names and their sign-off eligibility."""
     with connect() as connection:
         return [
             Handler.model_validate(row["payload"])
             for row in connection.execute(
-                "SELECT payload FROM handlers ORDER BY id"
+                select(t.handlers.c.payload).order_by(t.handlers.c.id)
             ).fetchall()
         ]

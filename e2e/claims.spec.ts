@@ -24,7 +24,7 @@ test("approve runs visibly, pays and survives page reload", async ({
   const duplicate = await request.post("/api/claims/E2E-APPROVE/run", {
     data: { thread_id: "duplicate" },
   });
-  expect(duplicate.status()).toBe(409);
+  expect(duplicate.status()).toBe(202);
   await expect(
     page
       .getByText("Read claim and supporting records", { exact: true })
@@ -69,10 +69,7 @@ test("over-limit agent payment is blocked until handler sign-off", async ({
   await select(page, "E2E-OVER");
   await page.getByRole("button", { name: "Run claim" }).click();
   await expect(page.getByText("Handler sign-off required")).toBeVisible();
-  await expect(page.getByText("Agent run completed.")).toBeVisible();
-  await expect(
-    page.getByText("Request simulated payment: request rejected (409)."),
-  ).toBeVisible();
+  await expect(page.getByText("Agent run paused for sign-off.")).toBeVisible();
   const rejected = await request.post("/api/claims/E2E-OVER/payment", {
     data: { amount: "1250.00" },
   });
@@ -80,13 +77,22 @@ test("over-limit agent payment is blocked until handler sign-off", async ({
   await expect(
     page.getByRole("button", { name: "Simulate payment" }),
   ).toHaveCount(0);
+  const beforeNotification = (await (
+    await request.get("http://127.0.0.1:8003/notifications")
+  ).json()) as { count: number };
   await page.getByLabel("Handler", { exact: true }).selectOption("HND-01");
   await page.getByRole("button", { name: "Sign off payout" }).click();
-  await expect(page.getByText("Signed off by Dana Whitfield.")).toBeVisible();
-  await page.getByRole("button", { name: "Simulate payment" }).click();
+  await expect(page.getByText(/Signed off by Dana Whitfield at/)).toBeVisible();
+  await expect(
+    page.getByText("The agent is completing the payment."),
+  ).toBeVisible();
   await expect(
     page.getByText("Simulated payment recorded: $1,250.00", { exact: true }),
   ).toBeVisible();
+  const afterNotification = (await (
+    await request.get("http://127.0.0.1:8003/notifications")
+  ).json()) as { count: number };
+  expect(afterNotification.count).toBeGreaterThan(beforeNotification.count);
   const repeated = await request.post("/api/claims/E2E-OVER/payment", {
     data: { amount: "1250.00" },
   });

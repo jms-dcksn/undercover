@@ -14,7 +14,7 @@ async def wait_for_attempt(client: httpx.AsyncClient, path: str, attempt: dict) 
     """Watch one attempt and return only its saved short result."""
     claim_id = attempt["claim_id"]
     deadline = datetime.fromisoformat(attempt["deadline"].replace("Z", "+00:00"))
-    while datetime.now(UTC) < deadline:
+    while True:
         response = await client.get(f"/api/claims/{claim_id}/run")
         response.raise_for_status()
         current = response.json()
@@ -28,8 +28,10 @@ async def wait_for_attempt(client: httpx.AsyncClient, path: str, attempt: dict) 
                 for task in response.json()["tasks"]
                 if task["claim_id"] == claim_id
             )
+        deadline = datetime.fromisoformat(current["deadline"].replace("Z", "+00:00"))
+        if datetime.now(UTC) >= deadline:
+            raise TimeoutError("Claim attempt exceeded its active-work deadline.")
         await asyncio.sleep(POLL_SECONDS)
-    raise TimeoutError("Claim attempt exceeded its deadline.")
 
 
 async def existing_attempt(

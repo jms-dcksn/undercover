@@ -112,7 +112,7 @@ class RunRecord(RunInput):
     error: str | None = None
     id: UUID
     claim_id: str
-    state: Literal["running", "completed", "failed"]
+    state: Literal["running", "paused", "completed", "failed"]
     created_at: datetime
     deadline: datetime
     finished_at: datetime | None

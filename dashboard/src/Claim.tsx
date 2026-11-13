@@ -13,7 +13,7 @@ import type {
 } from "./types";
 
 function whileRunning(data: ClaimDetail) {
-  return data.run?.state === "running";
+  return data.summary.state === "in_progress" || data.run?.state === "running";
 }
 
 export function Claim({
@@ -32,7 +32,7 @@ export function Claim({
     [queueRunning],
   );
   const resource = useResource<ClaimDetail>(`/api/claims/${id}`, pollClaim);
-  const running = resource.data?.run?.state === "running";
+  const running = resource.data ? whileRunning(resource.data) : false;
   const pollActivity = useCallback(() => running, [running]);
   const activity = useResource<ActivityEvent[]>(
     `/api/claims/${id}/activity`,

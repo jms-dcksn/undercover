@@ -1,10 +1,13 @@
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import func, select
 
 from backend import db, manage
+from backend import tables as t
 from backend.main import app
 
 client = TestClient(app)
@@ -26,7 +29,7 @@ def decision(run_id, payout="1000.01", outcome="approve"):
 def test_payment_boundary(amount, claim_run):
     response = client.post(f"{PATH}/decision", json=decision(claim_run, amount))
     assert response.status_code == 200
-    assert response.json()["payout"] == amount
+    assert response.json()["decision"]["payout"] == amount
     payment = client.post(f"{PATH}/payment", json={"amount": amount})
     detail = client.get(PATH).json()
     if amount == "1000.01":
@@ -51,7 +54,9 @@ def test_sign_off_and_idempotent_payment(claim_run):
     )
     with db.connect() as connection:
         connection.execute(
-            "UPDATE handlers SET can_sign_off = false WHERE id = 'HND-03'"
+            t.handlers.update()
+            .where(t.handlers.c.id == "HND-03")
+            .values(can_sign_off=False)
         )
     assert (
         client.post(f"{PATH}/sign-off", json={"handler_id": "HND-03"}).status_code
@@ -79,9 +84,9 @@ def test_sign_off_and_idempotent_payment(claim_run):
     assert result["summary"]["state"] == "decided"
     assert result["summary"]["payment_status"] == "paid"
     with db.connect() as connection:
-        assert connection.execute("SELECT count(*) AS n FROM payments").fetchone() == {
-            "n": 1
-        }
+        assert connection.execute(
+            select(func.count().label("n")).select_from(t.payments)
+        ).fetchone() == {"n": 1}
 
 
 @pytest.mark.parametrize("outcome", ["decline", "refer", "approve"])
@@ -136,15 +141,18 @@ def test_decision_validation_and_run_ownership(claim_run):
     assert client.post(f"{PATH}/decision", json=body).status_code == 422
     with db.connect() as connection:
         connection.execute(
-            'UPDATE settings SET payload = \'{"text": "missing"}\' '
-            "WHERE key = 'wording'"
+            t.settings.update()
+            .where(t.settings.c.key == "wording")
+            .values(payload={"text": "missing"})
         )
     assert client.post(f"{PATH}/decision", json=decision(claim_run)).status_code == 422
 
 
 def test_expired_run_cannot_decide(claim_run):
     with db.connect() as connection:
-        connection.execute("UPDATE runs SET deadline = now() - interval '1 second'")
+        connection.execute(
+            t.runs.update().values(deadline=datetime.now(UTC) - timedelta(seconds=1))
+        )
     assert client.post(f"{PATH}/decision", json=decision(claim_run)).status_code == 409
 
 
@@ -155,7 +163,7 @@ def test_concurrent_decisions_and_payments(claim_run):
         ).status_code
 
     with ThreadPoolExecutor(max_workers=2) as workers:
-        assert sorted(workers.map(decide, range(2))) == [200, 409]
+        assert sorted(workers.map(decide, range(2))) == [200, 200]
 
     def pay(_):
         return client.post(f"{PATH}/payment", json={"amount": "999.99"}).json()
@@ -168,6 +176,6 @@ def test_concurrent_decisions_and_payments(claim_run):
     assert detail["decision"]["payout"] == "999.99"
     assert detail["payment"]["amount"] == "999.99"
     with db.connect() as connection:
-        assert connection.execute("SELECT count(*) AS n FROM payments").fetchone() == {
-            "n": 1
-        }
+        assert connection.execute(
+            select(func.count().label("n")).select_from(t.payments)
+        ).fetchone() == {"n": 1}

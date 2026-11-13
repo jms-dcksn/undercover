@@ -45,7 +45,10 @@ export interface ClaimDetail {
   decision: Decision | null;
   sign_off: { handler_name: string; created_at: string } | null;
   payment: { amount: string; created_at: string } | null;
-  run: { id: string; state: "running" | "completed" | "failed" } | null;
+  run: {
+    id: string;
+    state: "running" | "paused" | "completed" | "failed";
+  } | null;
 }
 
 export interface Handler {

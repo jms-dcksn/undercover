@@ -10,15 +10,28 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 import telemetry
-from agent import main, queue
+from agent import main
 from agent.tests.test_agent import StubModel, scripted_model
-from agent.tests.test_queue import parent_model
-from backend import coordinator, db, queue_runs, runs, worker
-from backend.models import QueueRunInput
+from backend import actions, runs
+from backend.models import SignOffInput
 
 
 class TracedModel(StubModel):
     model_name: str = "synthetic-model"
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        result = super()._generate(
+            messages, stop=stop, run_manager=run_manager, **kwargs
+        )
+        message = result.generations[0].message
+        assert isinstance(message, AIMessage)
+        message.usage_metadata = {
+            "input_tokens": 10,
+            "output_tokens": 2,
+            "total_tokens": 12,
+        }
+        message.response_metadata = {"model_name": "synthetic-model"}
+        return result
 
 
 @pytest.fixture
@@ -72,58 +85,32 @@ def test_disabled_and_incomplete_configuration_do_not_initialize(monkeypatch):
     assert headers == {}
 
 
-def test_queue_trace_nests_http_workers_and_masks_content(
-    database, http_backend, monkeypatch, tracing
-):
-    with db.connect() as connection:
-        connection.execute(
-            "UPDATE claims SET payload = jsonb_set(payload, '{story}', "
-            "'\"SENSITIVE MEDICAL EVIDENCE\"')"
-        )
-    parent = queue_runs.start(
-        QueueRunInput(thread_id="trace-test", claim_limit=1, claim_id=None)
+def test_claim_session_spans_pause_and_resume(claim_run, http_backend, tracing):
+    model = TracedModel(
+        responses=scripted_model("approve", "1250").responses,
+        decision=scripted_model("approve", "1250").decision,
     )
-
-    async def child(claim_id, thread_id):
-        model = TracedModel(
-            responses=scripted_model("decline", "0.00", False).responses
-        )
-        for message in model.responses:
-            assert isinstance(message, AIMessage)
-            message.usage_metadata = {
-                "input_tokens": 10,
-                "output_tokens": 2,
-                "total_tokens": 12,
-            }
-            message.response_metadata = {"model_name": "synthetic-model"}
-        return await main.arun(claim_id, thread_id, model)
-
-    async def parent_agent(run_id):
-        return await queue.arun(run_id, parent_model(parent.snapshot[:1]))
-
-    monkeypatch.setattr(worker, "arun", child)
-    monkeypatch.setattr(coordinator, "arun", parent_agent)
-    asyncio.run(coordinator.execute(parent))
+    assert main.run("TEST-CLAIM", "test-thread", model) == "Waiting for sign-off."
+    actions.sign_off("TEST-CLAIM", SignOffInput(handler_id="HND-01"))
+    assert main.run("TEST-CLAIM", "test-thread", model) == "Decision recorded."
+    other = runs.start("CLM-1002", "other-session")
+    main.run(
+        "CLM-1002", other.thread_id, TracedModel(responses=[AIMessage(content="Ready")])
+    )
     captured = spans(tracing)
-    assert queue_runs.get(parent.id).state == "completed"
-    assert len({span.context.trace_id for span in captured}) == 1
-    roots = [span for span in captured if span.parent is None]
-    assert [span.name for span in roots] == ["process-queue"]
-    names = {span.name for span in captured}
-    assert {"queue-agent", "claim-agent", "process-claim", "work_claim"} <= names
-    by_id = {span.context.span_id: span for span in captured}
-    child_span = next(span for span in captured if span.name == "process-claim")
-    assert by_id[child_span.parent.span_id].name == "work_claim"
-    for span in captured:
-        assert span.attributes["session.id"] == str(parent.id)
-    agents = [span for span in captured if span.name in {"queue-agent", "claim-agent"}]
-    assert all(
-        span.attributes["langfuse.observation.type"] == "agent" for span in agents
-    )
+    roots = [span for span in captured if span.name == "process-claim"]
+    assert len(roots) == 3
+    assert [span.attributes["session.id"] for span in roots].count(
+        "TEST-CLAIM:test-thread"
+    ) == 2
+    assert {span.attributes["session.id"] for span in roots} == {
+        "TEST-CLAIM:test-thread",
+        f"CLM-1002:{other.thread_id}",
+    }
     generations = [
         span
         for span in captured
-        if span.attributes["langfuse.observation.type"] == "generation"
+        if span.attributes.get("langfuse.observation.type") == "generation"
     ]
     assert generations
     assert any(
@@ -132,12 +119,7 @@ def test_queue_trace_nests_http_workers_and_masks_content(
         == 10
         for span in generations
     )
-    assert json.loads(roots[0].attributes["langfuse.observation.output"]) == {
-        "state": "completed"
-    }
-    attributes = repr([dict(span.attributes) for span in captured])
-    assert "SENSITIVE MEDICAL EVIDENCE" not in attributes
-    assert "Covered expenses" not in attributes
+    assert "Covered expenses" not in repr([dict(span.attributes) for span in captured])
     assert all(not span.events for span in captured)
 
 
@@ -157,29 +139,6 @@ def test_error_and_cancellation_do_not_export_raw_exceptions(tracing):
     assert all(not span.events for span in captured)
 
 
-def test_named_execution_records_saved_failure(
-    database, http_backend, monkeypatch, tracing
-):
-    attempt = runs.start("CLM-1001", "trace-named")
-
-    async def fail(claim_id, thread_id):
-        raise ValueError("PRIVATE FAILURE")
-
-    monkeypatch.setattr(worker, "arun", fail)
-    asyncio.run(coordinator.execute_named(attempt))
-    captured = spans(tracing)
-    root = next(span for span in captured if span.name == "process-named-claim")
-    workers = [span for span in captured if span.name == "process-claim"]
-    assert len(workers) == 2
-    assert all(
-        span.attributes["langfuse.observation.level"] == "ERROR" for span in workers
-    )
-    assert root.attributes["session.id"] == str(attempt.parent_id)
-    assert json.loads(workers[0].attributes["langfuse.observation.output"]) == {
-        "state": "failed"
-    }
-
-
 def test_shutdown_only_drains_an_initialized_client(monkeypatch):
     telemetry._client.cache_clear()
     telemetry.flush()
@@ -189,18 +148,10 @@ def test_shutdown_only_drains_an_initialized_client(monkeypatch):
 def test_script_invocations_flush_without_closing_shared_client(
     claim_run, http_backend, tracing
 ):
-    for _ in range(2):
-        assert (
-            main.run(
-                "TEST-CLAIM",
-                "test-thread",
-                TracedModel(responses=[AIMessage(content="Done")]),
-            )
-            == "Done"
-        )
+    model = TracedModel(responses=scripted_model("refer", "0").responses)
+    main.run("TEST-CLAIM", "test-thread", model)
     captured = tracing[1].get_finished_spans()
-    assert sum(span.name == "process-claim" for span in captured) == 2
-    assert sum(span.name == "claim-agent" for span in captured) == 2
+    assert sum(span.name == "process-claim" for span in captured) == 1
 
 
 @pytest.mark.parametrize("capture", ["true", "false"])

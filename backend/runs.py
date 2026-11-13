@@ -1,14 +1,17 @@
-"""Single-process agent runs and their observable activity."""
+"""Persist claim attempt progress without treating interruptions as failures."""
 
+from datetime import UTC, datetime
 from uuid import UUID
 
+from fastapi import HTTPException
+from sqlalchemy import select
+
 from backend import queue_runs
-from backend.actions import approval_limit, pay_in
+from backend import tables as t
 from backend.db import Connection, connect
 from backend.models import (
     ActivityInput,
     ActivityRecord,
-    PaymentInput,
     QueueRunInput,
     RunRecord,
     TaskInput,
@@ -18,11 +21,14 @@ from backend.records import active_run, activity, lock_claim, required
 
 
 def start(claim_id: str, thread_id: str) -> RunRecord:
-    """Atomically reserve one waiting claim for an agent run."""
     parent = queue_runs.start(
         QueueRunInput(thread_id=thread_id, claim_limit=None, claim_id=claim_id),
         legacy=True,
     )
+    if parent.mode != "named" or parent.claim_id != claim_id:
+        raise HTTPException(409, "Another queue or named run is active.")
+    if parent.tasks:
+        return current(claim_id)
     queue_runs.write_tasks(
         parent.id,
         TasksInput(
@@ -37,13 +43,13 @@ def start(claim_id: str, thread_id: str) -> RunRecord:
 
 
 def current(claim_id: str) -> RunRecord:
-    """Read the most recent run for a claim."""
     with connect() as connection:
         row = required(
             connection.execute(
-                "SELECT * FROM runs WHERE claim_id = %s "
-                "ORDER BY created_at DESC LIMIT 1",
-                (claim_id,),
+                select(t.runs)
+                .where(t.runs.c.claim_id == claim_id)
+                .order_by(t.runs.c.created_at.desc())
+                .limit(1)
             ).fetchone(),
             "Run",
         )
@@ -51,88 +57,107 @@ def current(claim_id: str) -> RunRecord:
 
 
 def events(claim_id: str) -> list[ActivityRecord]:
-    """Read activity in committed sequence order."""
     with connect() as connection:
-        required(
-            connection.execute(
-                "SELECT id FROM claims WHERE id = %s", (claim_id,)
-            ).fetchone(),
-            "Claim",
-        )
+        lock_claim(connection, claim_id)
         return [
             ActivityRecord.model_validate(row)
             for row in connection.execute(
-                "SELECT * FROM activity WHERE claim_id = %s ORDER BY id", (claim_id,)
+                select(t.activity)
+                .where(t.activity.c.claim_id == claim_id)
+                .order_by(t.activity.c.id)
             ).fetchall()
         ]
 
 
 def record_event(claim_id: str, run_id: UUID, request: ActivityInput) -> ActivityRecord:
-    """Record tool activity only for the active, unexpired claim run."""
     with connect() as connection:
         lock_claim(connection, claim_id)
         active_run(connection, claim_id, run_id)
         row = connection.execute(
-            "INSERT INTO activity (claim_id, run_id, kind, message) "
-            "VALUES (%s, %s, %s, %s) RETURNING *",
-            (claim_id, run_id, request.kind, request.message),
+            t.activity.insert()
+            .values(claim_id=claim_id, run_id=run_id, **request.model_dump())
+            .returning(t.activity)
         ).fetchone()
         return ActivityRecord.model_validate(row)
 
 
 def finish(run: RunRecord, error: str | None) -> None:
-    """Finalize an attempt once, preserving committed business actions."""
     with connect() as connection:
-        if run.parent_id:
-            queue_runs.read_row(connection, run.parent_id)
         finish_in(connection, run, error)
 
 
 def finish_in(connection: Connection, run: RunRecord, error: str | None) -> None:
-    """Apply failure accounting and task reconciliation in one transaction."""
     claim = lock_claim(connection, run.claim_id)
     stored = required(
         connection.execute(
-            "SELECT * FROM runs WHERE id = %s FOR UPDATE", (run.id,)
+            select(t.runs).where(t.runs.c.id == run.id).with_for_update()
         ).fetchone(),
         "Run",
     )
     if stored["state"] != "running":
         return
-    if error is None and claim["state"] == "in_progress":
-        error = "The agent finished without recording a decision. Retry the claim."
-    recover_payment(connection, run.claim_id)
-    state = "failed" if error else "completed"
-    connection.execute(
-        "UPDATE runs SET state = %s, error = %s, finished_at = now() WHERE id = %s",
-        (state, error, run.id),
-    )
-    if error and claim["state"] == "in_progress":
-        connection.execute(
-            "UPDATE claims SET failures = failures + 1, last_error = %s, "
-            "state = CASE WHEN failures + 1 >= 2 THEN 'needs_handler' "
-            "ELSE 'waiting' END WHERE id = %s",
-            (error, run.claim_id),
-        )
-    activity(connection, run.claim_id, run.id, state, error or "Agent run completed.")
-    if run.parent_id:
-        task_state = queue_runs.terminal_state(connection, run.claim_id) or "todo"
-        result = queue_runs.outcome_line(connection, run.claim_id)
-        connection.execute(
-            "UPDATE tasks SET state = %s, result = %s "
-            "WHERE parent_id = %s AND claim_id = %s",
-            (task_state, result, run.parent_id, run.claim_id),
-        )
-
-
-def recover_payment(connection: Connection, claim_id: str) -> None:
-    """Recover a permitted unpaid approval without another model decision."""
     decision = connection.execute(
-        "SELECT * FROM decisions WHERE claim_id = %s", (claim_id,)
+        select(t.decisions).where(t.decisions.c.claim_id == run.claim_id)
     ).fetchone()
-    if (
+    paused = claim["state"] == "waiting_for_sign_off"
+    unpaid = (
         decision
         and decision["outcome"] == "approve"
-        and 0 < decision["payout"] <= approval_limit(connection)
-    ):
-        pay_in(connection, claim_id, PaymentInput(amount=decision["payout"]))
+        and decision["payout"] > 0
+        and not connection.execute(
+            select(t.payments).where(t.payments.c.claim_id == run.claim_id)
+        ).fetchone()
+    )
+    if unpaid and not paused:
+        if error and stored["error"] != error:
+            connection.execute(
+                t.runs.update().where(t.runs.c.id == run.id).values(error=error)
+            )
+            activity(connection, run.claim_id, run.id, "recovery", error)
+        return
+    if not decision and error is None:
+        error = "The agent finished without recording a decision. Retry the claim."
+    if error and decision:
+        activity(connection, run.claim_id, run.id, "recovery", error)
+        return
+    state = "failed" if error else "paused" if paused else "completed"
+    connection.execute(
+        t.runs.update()
+        .where(t.runs.c.id == run.id)
+        .values(
+            state=state, error=error, finished_at=None if paused else datetime.now(UTC)
+        )
+    )
+    if error:
+        failures = claim["failures"] + 1
+        connection.execute(
+            t.claims.update()
+            .where(t.claims.c.id == run.claim_id)
+            .values(
+                failures=failures,
+                last_error=error,
+                state="needs_handler"
+                if failures >= queue_runs.MAX_FAILURES
+                else "waiting",
+            )
+        )
+    activity(
+        connection,
+        run.claim_id,
+        run.id,
+        state,
+        error or "Agent run paused for sign-off."
+        if paused
+        else error or "Agent run completed.",
+    )
+    if run.parent_id:
+        connection.execute(
+            t.tasks.update()
+            .where(
+                t.tasks.c.parent_id == run.parent_id, t.tasks.c.claim_id == run.claim_id
+            )
+            .values(
+                state=queue_runs.terminal_state(connection, run.claim_id) or "todo",
+                result=queue_runs.outcome_line(connection, run.claim_id),
+            )
+        )

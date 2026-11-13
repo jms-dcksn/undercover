@@ -7,7 +7,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def product_modules() -> dict[str, ast.Module]:
-    paths = [ROOT / "telemetry.py"]
+    paths = [ROOT / "telemetry.py", ROOT / "payout_models.py"]
     paths.extend(
         path
         for package in ("agent", "backend")
@@ -36,15 +36,16 @@ def test_dependencies_point_toward_shared_modules():
     for module, tree in product_modules().items():
         dependencies = imports(tree)
         assert "backend.main" not in dependencies, module
-        if module == "telemetry":
+        if module in {"telemetry", "payout_models"}:
             assert not any(
                 name.startswith(("agent", "backend")) for name in dependencies
             )
         if module.startswith("agent."):
             assert not any(name.startswith("backend") for name in dependencies), module
-            entry_points = {"agent.main", "agent.queue", "agent.batch"}
-            assert not dependencies & entry_points, module
-        elif module not in {"backend.worker", "backend.coordinator"}:
+            entry_points = {"agent.main", "agent.batch", "agent.service"}
+            if module != "agent.__main__":
+                assert not dependencies & entry_points, module
+        else:
             assert not any(name.startswith("agent") for name in dependencies), module
 
 

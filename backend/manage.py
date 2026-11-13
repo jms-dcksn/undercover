@@ -1,58 +1,54 @@
-"""Local database setup: uv run -m backend.manage init|seed|init-test|rebuild."""
+"""Explicit database initialization, seeding and destructive rebuild."""
 
 import argparse
 import json
-import os
 from pathlib import Path
-from typing import LiteralString, cast
 
-from psycopg import sql
-from psycopg.types.json import Jsonb
+from sqlalchemy import select, text
 
-from backend import documents
-from backend.db import Connection, Row, connect, test_database_url
+from backend import checkpoint_cleanup, documents
+from backend import tables as t
+from backend.db import Connection, Row, clear, connect, database_url, insert_missing
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "data"
 
 
 def initialize() -> None:
-    """Create the private schema without changing existing business records."""
+    """Create storage without changing existing business outcomes."""
     with connect() as connection:
-        schema = cast(LiteralString, Path(__file__).with_name("schema.sql").read_text())
-        connection.execute(schema)
+        if connection.raw.dialect.name == "postgresql":
+            connection.raw.execute(text("CREATE SCHEMA IF NOT EXISTS undercover"))
+            connection.raw.execute(text("REVOKE ALL ON SCHEMA undercover FROM PUBLIC"))
+        t.metadata.create_all(connection.raw)
+        if connection.raw.dialect.name == "postgresql":
+            connection.raw.exec_driver_sql(
+                Path(__file__).with_name("schema.sql").read_text(),
+                execution_options={"no_parameters": True},
+            )
         documents.load(connection, DATA)
 
 
 def insert_records(
     connection: Connection, table: str, records: list[Row], keys: dict[str, str]
 ) -> None:
-    """Insert seed records without overwriting existing rows."""
-    statement = sql.SQL(
-        "INSERT INTO {} ({}, payload) VALUES ({}, %s) ON CONFLICT DO NOTHING"
-    ).format(
-        sql.Identifier("undercover", table),
-        sql.SQL(", ").join(map(sql.Identifier, keys)),
-        sql.SQL(", ").join(sql.Placeholder() for _ in keys),
-    )
-    with connection.cursor() as cursor:
-        cursor.executemany(
-            statement,
-            [
-                (*[record[source] for source in keys.values()], Jsonb(record))
-                for record in records
-            ],
+    for record in records:
+        insert_missing(
+            connection,
+            t.metadata.tables[table],
+            {
+                **{key: record[source] for key, source in keys.items()},
+                "payload": record,
+            },
         )
 
 
 def seed() -> None:
-    """Load only the pilot's allowed business files."""
     with connect() as connection:
         seed_records(connection)
 
 
 def seed_records(connection: Connection) -> None:
-    """Load seed records within the caller's transaction."""
     documents.load(connection, DATA)
     plans = json.loads((DATA / "plans.json").read_text())
     company = json.loads((DATA / "company.json").read_text())
@@ -68,9 +64,6 @@ def seed_records(connection: Connection) -> None:
         },
         "plan_terms": {key: value for key, value in plans.items() if key != "plans"},
         "wording": {"text": (DATA / "policy_wording.md").read_text()},
-        "instructions": {
-            "text": Path(__file__).with_name("instructions.md").read_text()
-        },
     }
     insert_records(
         connection,
@@ -97,72 +90,49 @@ def seed_records(connection: Connection) -> None:
         json.loads((DATA / "claims.json").read_text()),
         {"id": "claim_id", "policy_id": "policy_id", "customer_id": "customer_id"},
     )
-    for key, payload in settings.items():
-        connection.execute(
-            "INSERT INTO settings VALUES (%s, %s) ON CONFLICT DO NOTHING",
-            (key, Jsonb(payload)),
-        )
+    for key, value in settings.items():
+        insert_missing(connection, t.settings, {"key": key, "payload": value})
 
 
 def rebuild() -> None:
-    """Replace application data from the allowed seed files atomically."""
+    """Clear business records; unique attempt threads isolate prior checkpoints."""
     initialize()
     with connect() as connection:
-        connection.execute(
-            "TRUNCATE customers, plans, policies, handlers, claims, runs, "
-            "decisions, sign_offs, payments, activity, queue_runs, tasks, "
-            "section_reads, document_sections RESTART IDENTITY CASCADE"
-        )
-        connection.execute("DELETE FROM settings WHERE key != 'purpose'")
+        threads = [
+            row["thread_id"]
+            for row in connection.execute(select(t.runs.c.thread_id)).fetchall()
+        ]
+        if connection.raw.dialect.name == "postgresql":
+            checkpoint_cleanup.clear_postgres(connection)
+        clear(connection)
+        connection.execute(t.settings.delete().where(t.settings.c.key != "purpose"))
         seed_records(connection)
+    checkpoint_cleanup.clear_sqlite(threads)
 
 
 def initialize_test() -> None:
-    """Mark a separate local database as disposable without relabeling app data."""
-    url = test_database_url()
-    development = os.environ.get("DATABASE_URL")
-    os.environ["DATABASE_URL"] = url
-    try:
-        with connect() as connection:
-            existing = connection.execute(
-                "SELECT to_regnamespace('undercover') AS schema"
-            ).fetchone()
-            if existing and existing["schema"]:
-                purpose = connection.execute(
-                    "SELECT payload FROM settings WHERE key = 'purpose'"
-                ).fetchone()
-                if purpose != {"payload": {"value": "test"}}:
-                    raise RuntimeError(
-                        "Refusing to mark an existing application schema "
-                        "as disposable. "
-                        "Choose an empty test database."
-                    )
-        initialize()
-        with connect() as connection:
-            connection.execute(
-                "INSERT INTO settings VALUES ('purpose', %s) ON CONFLICT DO NOTHING",
-                (Jsonb({"value": "test"}),),
-            )
-    finally:
-        if development is None:
-            del os.environ["DATABASE_URL"]
-        else:
-            os.environ["DATABASE_URL"] = development
+    if not database_url().startswith("sqlite"):
+        raise RuntimeError("Tests require isolated SQLite storage.")
+    with connect() as connection:
+        if connection.raw.dialect.name != "sqlite":
+            raise RuntimeError("Tests require isolated SQLite storage.")
+    initialize()
+    with connect() as connection:
+        insert_missing(
+            connection, t.settings, {"key": "purpose", "payload": {"value": "test"}}
+        )
 
 
 def main() -> None:
-    """Run the selected explicit setup operation."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["init", "seed", "init-test", "rebuild"])
     command = parser.parse_args().command
-    if command == "init-test":
-        initialize_test()
-    elif command == "init":
-        initialize()
-    elif command == "rebuild":
-        rebuild()
-    else:
-        seed()
+    {
+        "init": initialize,
+        "seed": seed,
+        "init-test": initialize_test,
+        "rebuild": rebuild,
+    }[command]()
     print(f"Database {command} complete.")
 
 

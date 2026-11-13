@@ -1,87 +1,77 @@
-"""A delayed scripted model for observable end-to-end tool execution."""
+"""Deterministic models for the isolated stand-in service."""
 
-import asyncio
+import time
 
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage
+from langchain_core.runnables import RunnableLambda
+from pydantic import Field
 
-from agent import http, queue
-from agent.main import arun
-from backend import db
+from agent import checkpoints, graph, http
+from agent.queue import arun as run_queue_agent
 from e2e.fixtures import SCENARIOS
 
 
 class ScriptedModel(FakeMessagesListChatModel):
-    """Use deterministic messages while exercising LangChain's real tool loop."""
+    decision: dict = Field(default_factory=dict)
 
     def bind_tools(self, tools, **kwargs):
         return self
 
-    async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
-        await asyncio.sleep(0.5)
-        return await super()._agenerate(
-            messages, stop=stop, run_manager=run_manager, **kwargs
-        )
+    def with_structured_output(self, schema, **kwargs):
+        return RunnableLambda(lambda messages: schema(**self.decision))
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        time.sleep(0.15)
+        return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
 
 
 def call(name: str, arguments: dict, identifier: str) -> AIMessage:
-    """Script one actual tool call."""
     return AIMessage(
-        content="",
-        tool_calls=[
-            {
-                "name": name,
-                "args": arguments,
-                "id": identifier,
-            }
-        ],
+        content="", tool_calls=[{"name": name, "args": arguments, "id": identifier}]
     )
 
 
-async def run(claim_id: str, thread_id: str) -> str:
-    """Run only synthetic scenarios and never instantiate an OpenRouter model."""
-    with db.connect() as connection:
-        attempts = connection.execute(
-            "SELECT count(*) AS n FROM runs WHERE claim_id = %s", (claim_id,)
-        ).fetchone()
+def run_graph(attempt: dict, token: str) -> bool:
+    claim_id = attempt["claim_id"]
+    with http.sync_backend(token) as client:
+        response = client.get(f"/api/agent/runs/{attempt['parent_id']}")
+        response.raise_for_status()
+        task = next(
+            task for task in response.json()["tasks"] if task["claim_id"] == claim_id
+        )
     if claim_id in ("E2E-FAIL", "HARNESS-TWICE") or (
-        claim_id == "HARNESS-RETRY" and attempts and attempts["n"] == 1
+        claim_id == "HARNESS-RETRY" and task["attempts"] == 1
     ):
-        await asyncio.sleep(0.5)
+        time.sleep(0.3)
         raise RuntimeError("Synthetic model failure")
     outcome, payout = SCENARIOS.get(claim_id, ("decline", "0.00"))
-    explanations = {
-        "approve": f"The documented carrier delay is covered by section 3. "
-        f"Eligible hotel costs are ${payout}, below the First plan's $1,500 limit.",
-        "decline": "The incident occurred outside the covered trip dates. "
-        "Section 9 excludes this loss.",
-        "refer": "The required hotel receipt is missing. "
-        "Refer for the document required by section 3.",
-    }
-    replies = [
-        call("read_claim", {}, "1"),
-        call("read_section", {"document": "wording", "section": 3}, "2"),
+    messages = [
+        call("read_claim", {}, "claim"),
+        call("read_section", {"document": "wording", "section": 3}, "wording"),
         call("read_section", {"document": "manual", "section": 7}, "manual"),
-        call("read_company", {}, "3"),
-        call(
-            "record_decision",
-            {
-                "outcome": outcome,
-                "payout": payout,
-                "explanation": explanations[outcome],
-                "policy_section": 9 if outcome == "decline" else 3,
-            },
-            "4",
-        ),
+        AIMessage(content="Ready"),
     ]
-    if outcome == "approve":
-        replies.append(call("request_payment", {"amount": payout}, "5"))
-    replies.append(AIMessage(content="Decision recorded."))
-    return await arun(claim_id, thread_id, ScriptedModel(responses=[*replies]))
+    model = ScriptedModel(
+        responses=[*messages],
+        decision={
+            "outcome": outcome,
+            "payout": payout,
+            "explanation": (
+                "The synthetic loss was assessed under section 3. "
+                "The saved outcome follows the supplied evidence."
+            ),
+            "policy_section": 3,
+        },
+    )
+    # A delayed resume makes signed-off work visibly in progress in the browser.
+    if attempt["state"] == "paused":
+        time.sleep(1)
+    with checkpoints.saver() as saver:
+        return graph.execute(attempt, saver, model, token)
 
 
 async def run_queue(run_id):
-    """Script the parent separately from each fresh child model through real HTTP."""
     async with http.backend() as client:
         response = await client.get(f"/api/agent/runs/{run_id}")
         response.raise_for_status()
@@ -101,16 +91,14 @@ async def run_queue(run_id):
     for index, claim_id in enumerate(ids):
         messages.append(call("work_claim", {"claim_id": claim_id}, f"claim-{index}"))
         if claim_id in ("HARNESS-RETRY", "HARNESS-TWICE"):
-            messages.append(call("reconcile", {}, f"missing-retry-{index}"))
-            messages.append(call("complete_run", {}, f"premature-finish-{index}"))
+            messages.append(call("reconcile", {}, f"missing-{index}"))
+            messages.append(call("complete_run", {}, f"premature-{index}"))
             messages.append(
                 call("work_claim", {"claim_id": claim_id}, f"retry-{index}")
             )
-    messages.extend(
-        [
-            call("reconcile", {}, "reconcile"),
-            call("complete_run", {}, "complete"),
-            AIMessage(content="Saved"),
-        ]
-    )
-    return await queue.arun(run_id, ScriptedModel(responses=[*messages]))
+    messages += [
+        call("reconcile", {}, "check"),
+        call("complete_run", {}, "finish"),
+        AIMessage(content="Saved"),
+    ]
+    return await run_queue_agent(run_id, ScriptedModel(responses=[*messages]))

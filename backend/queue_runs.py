@@ -1,12 +1,13 @@
-"""Persist queue plans and serialize admission against authoritative claim state."""
+"""Stored queue scope, admission and reconciliation."""
 
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException
-from psycopg.errors import UniqueViolation
-from psycopg.types.json import Jsonb
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 
+from backend import tables as t
 from backend.db import Connection, Row, connect
 from backend.models import (
     QueueRunInput,
@@ -15,6 +16,7 @@ from backend.models import (
     RunRecord,
     TasksInput,
 )
+from backend.ownership import assert_owner
 from backend.records import activity, lock_claim, required
 
 ATTEMPT_SECONDS = 120
@@ -23,92 +25,120 @@ MAX_FAILURES = 2
 
 
 def read_row(connection: Connection, run_id: UUID, *, active: bool = False) -> Row:
-    """Lock a parent before modifying its plan or admitting work."""
     row = required(
         connection.execute(
-            "SELECT * FROM queue_runs WHERE id = %s FOR UPDATE", (run_id,)
+            select(t.queue_runs).where(t.queue_runs.c.id == run_id).with_for_update()
         ).fetchone(),
         "Queue run",
     )
-    if active and (row["state"] != "running" or row["deadline"] <= datetime.now(UTC)):
+    if active:
+        assert_owner(connection, f"parent:{run_id}")
+    if active and row["state"] != "running":
         raise HTTPException(409, "Queue run is no longer active.")
     return row
 
 
 def record(connection: Connection, row: Row) -> QueueRunRecord:
-    """Read the ordered tasks with a parent record."""
+    attempts = (
+        select(func.count())
+        .where(
+            t.runs.c.parent_id == t.tasks.c.parent_id,
+            t.runs.c.claim_id == t.tasks.c.claim_id,
+        )
+        .correlate(t.tasks)
+        .scalar_subquery()
+    )
     tasks = connection.execute(
-        "SELECT t.*, c.failures, c.last_error AS error, "
-        "(SELECT count(*) FROM runs r WHERE r.parent_id = t.parent_id "
-        "AND r.claim_id = t.claim_id) AS attempts FROM tasks t "
-        "JOIN claims c ON c.id = t.claim_id WHERE parent_id = %s ORDER BY position",
-        (row["id"],),
+        select(
+            t.tasks,
+            t.claims.c.failures,
+            t.claims.c.last_error.label("error"),
+            attempts.label("attempts"),
+        )
+        .join(t.claims)
+        .where(t.tasks.c.parent_id == row["id"])
+        .order_by(t.tasks.c.position)
     ).fetchall()
     return QueueRunRecord.model_validate({**row, "tasks": tasks})
 
 
 def get(run_id: UUID) -> QueueRunRecord:
-    """Read a stored parent and its plan."""
     with connect() as connection:
         return record(connection, read_row(connection, run_id))
 
 
 def latest() -> QueueRunRecord | None:
-    """Retain the last terminal run until another starts."""
     with connect() as connection:
         row = connection.execute(
-            "SELECT * FROM queue_runs ORDER BY created_at DESC LIMIT 1"
+            select(t.queue_runs).order_by(t.queue_runs.c.created_at.desc()).limit(1)
         ).fetchone()
-        return record(connection, row) if row else None
+        return record(connection, dict(row)) if row else None
 
 
 def start(request: QueueRunInput, *, legacy: bool = False) -> QueueRunRecord:
-    """Snapshot eligible work and acquire the database-wide coordinator slot."""
     try:
         with connect() as connection:
+            existing = connection.execute(
+                select(t.queue_runs)
+                .where(t.queue_runs.c.state == "running")
+                .with_for_update()
+            ).fetchone()
+            if existing:
+                return record(connection, dict(existing))
+            if (
+                request.claim_id
+                and lock_claim(connection, request.claim_id)["state"] != "waiting"
+            ):
+                raise HTTPException(409, "Only a waiting claim can be started.")
+            query = select(t.claims.c.id).where(
+                t.claims.c.state == "waiting",
+                ~select(t.decisions.c.claim_id)
+                .where(t.decisions.c.claim_id == t.claims.c.id)
+                .exists(),
+            )
             if request.claim_id:
-                claim = lock_claim(connection, request.claim_id)
-                if claim["state"] != "waiting":
-                    raise HTTPException(409, "Only a waiting claim can be started.")
-            rows = connection.execute(
-                "SELECT c.id FROM claims c WHERE state = 'waiting' "
-                "AND NOT EXISTS (SELECT 1 FROM decisions d WHERE d.claim_id = c.id) "
-                "AND (%s::text IS NULL OR c.id = %s) ORDER BY c.id",
-                (request.claim_id, request.claim_id),
-            ).fetchall()
-            snapshot = [row["id"] for row in rows]
+                query = query.where(t.claims.c.id == request.claim_id)
+            snapshot = [
+                row["id"]
+                for row in connection.execute(query.order_by(t.claims.c.id)).fetchall()
+            ]
             count = min(len(snapshot), request.claim_limit or len(snapshot))
             row = connection.execute(
-                "INSERT INTO queue_runs "
-                "(id, thread_id, mode, claim_id, claim_limit, snapshot, state, "
-                "deadline, legacy) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) "
-                "RETURNING *",
-                (
-                    uuid4(),
-                    request.thread_id,
-                    "named" if request.claim_id else "queue",
-                    request.claim_id,
-                    request.claim_limit,
-                    Jsonb(snapshot),
-                    "running",
-                    datetime.now(UTC)
+                t.queue_runs.insert()
+                .values(
+                    id=uuid4(),
+                    thread_id=request.thread_id,
+                    mode="named" if request.claim_id else "queue",
+                    claim_id=request.claim_id,
+                    claim_limit=request.claim_limit,
+                    snapshot=snapshot,
+                    state="running",
+                    deadline=datetime.now(UTC)
                     + timedelta(seconds=OVERHEAD_SECONDS + count * ATTEMPT_SECONDS * 2),
-                    legacy,
-                ),
+                    legacy=legacy,
+                )
+                .returning(t.queue_runs)
             ).fetchone()
             return record(connection, required(row, "Queue run"))
-    except UniqueViolation as error:
+    except IntegrityError as error:
         raise HTTPException(409, "Another queue or named run is active.") from error
 
 
 def terminal_state(connection: Connection, claim_id: str) -> str | None:
-    """Derive terminal task state from committed business outcomes."""
     row = required(
         connection.execute(
-            "SELECT c.state, d.outcome, d.payout, p.claim_id AS paid "
-            "FROM claims c LEFT JOIN decisions d ON c.id = d.claim_id "
-            "LEFT JOIN payments p ON c.id = p.claim_id WHERE c.id = %s",
-            (claim_id,),
+            select(
+                t.claims.c.state,
+                t.decisions.c.outcome,
+                t.decisions.c.payout,
+                t.payments.c.claim_id.label("paid"),
+            )
+            .select_from(
+                t.claims.outerjoin(t.decisions).outerjoin(
+                    t.payments, t.payments.c.claim_id == t.claims.c.id
+                )
+            )
+            .where(t.claims.c.id == claim_id)
         ).fetchone(),
         "Claim",
     )
@@ -119,37 +149,46 @@ def terminal_state(connection: Connection, claim_id: str) -> str | None:
         return "left_for_handler"
     if row["outcome"]:
         if row["outcome"] == "approve" and row["payout"] > 0 and not row["paid"]:
-            return "left_for_handler"
+            return None
         return "done"
     return None
 
 
 def write_tasks(run_id: UUID, request: TasksInput) -> QueueRunRecord:
-    """Store the model's ordered plan without allowing invented outcomes."""
     ids = [task.claim_id for task in request.tasks]
     if len(set(ids)) != len(ids):
         raise HTTPException(422, "Tasks must have unique claim IDs.")
     with connect() as connection:
         parent = read_row(connection, run_id, active=True)
-        admitted = connection.execute(
-            "SELECT claim_id FROM tasks WHERE parent_id = %s AND admitted", (run_id,)
+        stored = connection.execute(
+            select(t.tasks).where(t.tasks.c.parent_id == run_id)
         ).fetchall()
-        if any(row["claim_id"] not in ids for row in admitted):
+        if any(row["claim_id"] not in ids for row in stored if row["admitted"]):
             raise HTTPException(409, "Admitted work cannot be deleted.")
         for position, task in enumerate(request.tasks):
             if task.claim_id not in parent["snapshot"]:
                 raise HTTPException(422, "Task claim is outside this run snapshot.")
             validate_task(connection, run_id, task.claim_id, task.state)
-            connection.execute(
-                "INSERT INTO tasks (parent_id, claim_id, position, description, state) "
-                "VALUES (%s, %s, %s, %s, %s) ON CONFLICT (parent_id, claim_id) "
-                "DO UPDATE SET position = EXCLUDED.position, "
-                "description = EXCLUDED.description, state = EXCLUDED.state",
-                (run_id, task.claim_id, position, task.description, task.state),
+            key = (t.tasks.c.parent_id == run_id) & (
+                t.tasks.c.claim_id == task.claim_id
             )
+            values = {
+                "position": position,
+                "description": task.description,
+                "state": task.state,
+            }
+            if any(row["claim_id"] == task.claim_id for row in stored):
+                connection.execute(t.tasks.update().where(key).values(**values))
+            else:
+                connection.execute(
+                    t.tasks.insert().values(
+                        parent_id=run_id, claim_id=task.claim_id, **values
+                    )
+                )
         connection.execute(
-            "DELETE FROM tasks WHERE parent_id = %s AND NOT (claim_id = ANY(%s))",
-            (run_id, ids),
+            t.tasks.delete().where(
+                t.tasks.c.parent_id == run_id, t.tasks.c.claim_id.not_in(ids)
+            )
         )
         return record(connection, parent)
 
@@ -157,42 +196,46 @@ def write_tasks(run_id: UUID, request: TasksInput) -> QueueRunRecord:
 def validate_task(
     connection: Connection, parent_id: UUID, claim_id: str, state: str
 ) -> None:
-    """Prevent plan edits from masking incomplete work."""
     terminal = terminal_state(connection, claim_id)
     active = connection.execute(
-        "SELECT id FROM runs WHERE parent_id = %s AND claim_id = %s "
-        "AND state = 'running'",
-        (parent_id, claim_id),
+        select(t.runs.c.id).where(
+            t.runs.c.parent_id == parent_id,
+            t.runs.c.claim_id == claim_id,
+            t.runs.c.state == "running",
+        )
     ).fetchone()
     if terminal and state != terminal:
         raise HTTPException(409, f"Recorded outcome requires {terminal}.")
     if not terminal and state in ("done", "left_for_handler"):
         raise HTTPException(409, "No recorded terminal outcome for this task.")
-    if (state == "in_progress") != bool(active):
+    if not terminal and (state == "in_progress") != bool(active):
         raise HTTPException(409, "Task progress must match its active attempt.")
 
 
 def delegate(run_id: UUID, claim_id: str) -> RunRecord:
-    """Reserve one distinct cap slot and one fresh claim attempt atomically."""
     with connect() as connection:
         parent = read_row(connection, run_id, active=True)
         if claim_id not in parent["snapshot"]:
             raise HTTPException(409, "Claim is outside this run snapshot.")
         task = required(
             connection.execute(
-                "SELECT * FROM tasks WHERE parent_id = %s AND claim_id = %s",
-                (run_id, claim_id),
+                select(t.tasks).where(
+                    t.tasks.c.parent_id == run_id, t.tasks.c.claim_id == claim_id
+                )
             ).fetchone(),
             "Planned task",
         )
         active = connection.execute(
-            "SELECT id FROM runs WHERE parent_id = %s AND state = 'running'", (run_id,)
+            select(t.runs).where(
+                t.runs.c.parent_id == run_id, t.runs.c.state == "running"
+            )
         ).fetchone()
         if active:
             raise HTTPException(409, "Wait for the active claim attempt first.")
         admitted = connection.execute(
-            "SELECT count(*) AS n FROM tasks WHERE parent_id = %s AND admitted",
-            (run_id,),
+            select(func.count().label("n")).where(
+                t.tasks.c.parent_id == run_id, t.tasks.c.admitted
+            )
         ).fetchone()
         if (
             not task["admitted"]
@@ -205,27 +248,27 @@ def delegate(run_id: UUID, claim_id: str) -> RunRecord:
         if claim["state"] != "waiting" or claim["failures"] >= MAX_FAILURES:
             raise HTTPException(409, "Claim is not eligible for another attempt.")
         row = connection.execute(
-            "INSERT INTO runs (id, claim_id, thread_id, parent_id, state, deadline) "
-            "VALUES (%s, %s, %s, %s, 'running', %s) RETURNING *",
-            (
-                uuid4(),
-                claim_id,
-                str(uuid4()),
-                run_id,
-                min(
-                    parent["deadline"],
-                    datetime.now(UTC) + timedelta(seconds=ATTEMPT_SECONDS),
-                ),
-            ),
+            t.runs.insert()
+            .values(
+                id=uuid4(),
+                claim_id=claim_id,
+                thread_id=str(uuid4()),
+                parent_id=run_id,
+                state="running",
+                deadline=datetime.now(UTC) + timedelta(seconds=ATTEMPT_SECONDS),
+            )
+            .returning(t.runs)
         ).fetchone()
         attempt = RunRecord.model_validate(row)
         connection.execute(
-            "UPDATE claims SET state = 'in_progress' WHERE id = %s", (claim_id,)
+            t.claims.update()
+            .where(t.claims.c.id == claim_id)
+            .values(state="in_progress")
         )
         connection.execute(
-            "UPDATE tasks SET admitted = true, state = 'in_progress' "
-            "WHERE parent_id = %s AND claim_id = %s",
-            (run_id, claim_id),
+            t.tasks.update()
+            .where(t.tasks.c.parent_id == run_id, t.tasks.c.claim_id == claim_id)
+            .values(admitted=True, state="in_progress")
         )
         activity(
             connection, claim_id, attempt.id, "started", "Fresh claim attempt started."
@@ -234,14 +277,25 @@ def delegate(run_id: UUID, claim_id: str) -> RunRecord:
 
 
 def reconcile_in(connection: Connection, parent: Row) -> Reconciliation:
-    """Compare the immutable scope and cap with actual attempts and outcomes."""
+    active_query = (
+        select(t.runs.c.id)
+        .where(
+            t.runs.c.parent_id == t.tasks.c.parent_id,
+            t.runs.c.claim_id == t.tasks.c.claim_id,
+            t.runs.c.state == "running",
+        )
+        .correlate(t.tasks)
+        .exists()
+    )
     tasks = connection.execute(
-        "SELECT t.*, c.state AS claim_state, EXISTS(SELECT 1 FROM runs r "
-        "WHERE r.parent_id = t.parent_id AND r.claim_id = t.claim_id "
-        "AND r.state = 'running') AS active_attempt FROM tasks t "
-        "JOIN claims c ON c.id = t.claim_id "
-        "WHERE parent_id = %s AND admitted ORDER BY position",
-        (parent["id"],),
+        select(
+            t.tasks,
+            t.claims.c.state.label("claim_state"),
+            active_query.label("active_attempt"),
+        )
+        .join(t.claims)
+        .where(t.tasks.c.parent_id == parent["id"], t.tasks.c.admitted)
+        .order_by(t.tasks.c.position)
     ).fetchall()
     admitted = {task["claim_id"] for task in tasks}
     slots = max(0, (parent["claim_limit"] or len(parent["snapshot"])) - len(admitted))
@@ -259,54 +313,62 @@ def reconcile_in(connection: Connection, parent: Row) -> Reconciliation:
 
 
 def reconcile(run_id: UUID) -> Reconciliation:
-    """Report missing work and retries without selecting a work order."""
     with connect() as connection:
         return reconcile_in(connection, read_row(connection, run_id, active=True))
 
 
 def complete(run_id: UUID) -> QueueRunRecord:
-    """Recheck scope and save a summary derived only from committed records."""
     with connect() as connection:
         parent = read_row(connection, run_id, active=True)
         result = reconcile_in(connection, parent)
         if not result.ready:
             raise HTTPException(409, result.model_dump())
-        counts = connection.execute(
-            "SELECT count(*) AS handled, "
-            "count(*) FILTER (WHERE c.failures > 0) AS failures, "
-            "count(*) FILTER (WHERE t.state = 'left_for_handler') AS handler, "
-            "count(p.claim_id) AS payments, count(d.claim_id) AS decisions "
-            "FROM tasks t "
-            "JOIN claims c ON c.id = t.claim_id "
-            "LEFT JOIN decisions d ON d.claim_id = c.id "
-            "LEFT JOIN payments p ON p.claim_id = c.id "
-            "WHERE parent_id = %s AND admitted",
-            (run_id,),
-        ).fetchone()
-        counts = required(counts, "Counts")
+        tasks = connection.execute(
+            select(
+                t.tasks,
+                t.claims.c.failures,
+                t.decisions.c.outcome,
+                t.payments.c.claim_id.label("paid"),
+            )
+            .select_from(t.tasks.join(t.claims))
+            .outerjoin(t.decisions, t.decisions.c.claim_id == t.claims.c.id)
+            .outerjoin(t.payments, t.payments.c.claim_id == t.claims.c.id)
+            .where(t.tasks.c.parent_id == run_id, t.tasks.c.admitted)
+        ).fetchall()
         summary = (
-            f"{counts['handled']} claims handled; {counts['decisions']} decisions; "
-            f"{counts['payments']} payments; "
-            f"{counts['failures']} claims with failures; "
-            f"{counts['handler']} left for handler; {result.outside_cap} outside cap."
+            f"{len(tasks)} claims handled; "
+            f"{sum(bool(x['outcome']) for x in tasks)} decisions; "
+            f"{sum(bool(x['paid']) for x in tasks)} payments; "
+            f"{sum(x['failures'] > 0 for x in tasks)} claims with failures; "
+            f"{sum(x['state'] == 'left_for_handler' for x in tasks)} left for handler; "
+            f"{result.outside_cap} outside cap."
         )
         row = connection.execute(
-            "UPDATE queue_runs SET state = 'completed', summary = %s, "
-            "finished_at = now() "
-            "WHERE id = %s RETURNING *",
-            (summary, run_id),
+            t.queue_runs.update()
+            .where(t.queue_runs.c.id == run_id)
+            .values(state="completed", summary=summary, finished_at=datetime.now(UTC))
+            .returning(t.queue_runs)
         ).fetchone()
         return record(connection, required(row, "Queue run"))
 
 
 def outcome_line(connection: Connection, claim_id: str) -> str:
-    """Summarize saved state without copying evidence or model explanations."""
     row = required(
         connection.execute(
-            "SELECT c.state, c.failures, c.last_error, d.outcome, d.payout, p.amount "
-            "FROM claims c LEFT JOIN decisions d ON c.id = d.claim_id "
-            "LEFT JOIN payments p ON p.claim_id = c.id WHERE c.id = %s",
-            (claim_id,),
+            select(
+                t.claims.c.state,
+                t.claims.c.failures,
+                t.claims.c.last_error,
+                t.decisions.c.outcome,
+                t.decisions.c.payout,
+                t.payments.c.amount,
+            )
+            .select_from(
+                t.claims.outerjoin(t.decisions).outerjoin(
+                    t.payments, t.payments.c.claim_id == t.claims.c.id
+                )
+            )
+            .where(t.claims.c.id == claim_id)
         ).fetchone(),
         "Claim",
     )

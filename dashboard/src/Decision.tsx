@@ -117,7 +117,8 @@ export function Decision({
           ) : null}
           {signOff ? (
             <p className="confirmation">
-              Signed off by {signOff.handler_name}.
+              Signed off by {signOff.handler_name} at{" "}
+              {new Date(signOff.created_at).toLocaleString("en-US")}.
             </p>
           ) : null}
           {payment ? (
@@ -125,18 +126,8 @@ export function Decision({
               Simulated payment recorded: {money(payment.amount)}
             </p>
           ) : null}
-          {summary.payment_status === "pending" &&
-          decision.outcome === "approve" &&
-          detail.run?.state !== "running" ? (
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => {
-                void mutate("payment", { amount: decision.payout });
-              }}
-            >
-              Simulate payment
-            </button>
+          {summary.state === "in_progress" && signOff && !payment ? (
+            <p role="status">The agent is completing the payment.</p>
           ) : null}
         </>
       ) : (

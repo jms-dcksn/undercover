@@ -1,17 +1,18 @@
 """Transactional decisions, handler sign-off and simulated payments."""
 
-from datetime import UTC, datetime
 from decimal import Decimal
 from uuid import UUID
 
 from fastapi import HTTPException
+from sqlalchemy import select
 
+from backend import queries
+from backend import tables as t
 from backend.db import Connection, connect
 from backend.models import (
+    ClaimDetail,
     DecisionInput,
-    DecisionRecord,
     PaymentInput,
-    PaymentRecord,
     SignOffInput,
     SignOffRecord,
 )
@@ -19,52 +20,40 @@ from backend.records import active_run, activity, lock_claim, required, setting
 
 
 def approval_limit(connection: Connection) -> Decimal:
-    """Read the operational sign-off threshold without manual handling rules."""
     return Decimal(str(setting(connection, "company")["payout_approval_limit"]))
 
 
-def decide(claim_id: str, request: DecisionInput) -> DecisionRecord:
-    """Save one immutable decision from the claim's active, unexpired run."""
+def decide(claim_id: str, request: DecisionInput) -> ClaimDetail:
+    """Record once; identical replay returns the current claim."""
     with connect() as connection:
         claim = lock_claim(connection, claim_id)
-        run = connection.execute(
-            "SELECT * FROM runs WHERE id = %s AND claim_id = %s",
-            (request.run_id, claim_id),
+        stored = connection.execute(
+            select(t.decisions).where(t.decisions.c.claim_id == claim_id)
         ).fetchone()
+        if stored:
+            if any(stored[key] != value for key, value in request.model_dump().items()):
+                raise HTTPException(409, "The claim already has a different decision.")
+            return queries.detail_in(connection, claim_id)
+        active_run(connection, claim_id, request.run_id)
+        if claim["state"] != "in_progress":
+            raise HTTPException(409, "Only the active claim run can decide.")
         if (
-            claim["state"] != "in_progress"
-            or not run
-            or run["state"] != "running"
-            or run["deadline"] <= datetime.now(UTC)
+            f"## {request.policy_section}. "
+            not in setting(connection, "wording")["text"]
         ):
-            raise HTTPException(409, "Only the active, unexpired claim run can decide.")
-        if connection.execute(
-            "SELECT claim_id FROM decisions WHERE claim_id = %s", (claim_id,)
-        ).fetchone():
-            raise HTTPException(409, "The claim already has a decision.")
-        wording = setting(connection, "wording")["text"]
-        if f"## {request.policy_section}. " not in wording:
             raise HTTPException(422, "The cited policy section does not exist.")
         state = "decided"
         if request.outcome == "approve" and request.payout > approval_limit(connection):
             state = "waiting_for_sign_off"
-        row = connection.execute(
-            "INSERT INTO decisions "
-            "(claim_id, run_id, outcome, payout, explanation, "
-            "policy_section, manual_version) "
-            "VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING *",
-            (
-                claim_id,
-                request.run_id,
-                request.outcome,
-                request.payout,
-                request.explanation,
-                request.policy_section,
-                setting(connection, "manual_version")["version"],
-            ),
-        ).fetchone()
         connection.execute(
-            "UPDATE claims SET state = %s WHERE id = %s", (state, claim_id)
+            t.decisions.insert().values(
+                claim_id=claim_id,
+                **request.model_dump(),
+                manual_version=setting(connection, "manual_version")["version"],
+            )
+        )
+        connection.execute(
+            t.claims.update().where(t.claims.c.id == claim_id).values(state=state)
         )
         activity(
             connection,
@@ -74,16 +63,16 @@ def decide(claim_id: str, request: DecisionInput) -> DecisionRecord:
             f"Decision recorded: {request.outcome}, ${request.payout:,.2f}; "
             f"policy section {request.policy_section}.",
         )
-        return DecisionRecord.model_validate(row)
+        return queries.detail_in(connection, claim_id)
 
 
 def sign_off(claim_id: str, request: SignOffInput) -> SignOffRecord:
-    """Record eligible handler sign-off for the immutable approved payout."""
+    """Save handler approval; execution resumes only after this commits."""
     with connect() as connection:
         lock_claim(connection, claim_id)
         decision = required(
             connection.execute(
-                "SELECT * FROM decisions WHERE claim_id = %s", (claim_id,)
+                select(t.decisions).where(t.decisions.c.claim_id == claim_id)
             ).fetchone(),
             "Decision",
         )
@@ -93,20 +82,28 @@ def sign_off(claim_id: str, request: SignOffInput) -> SignOffRecord:
             raise HTTPException(409, "This decision does not require sign-off.")
         handler = required(
             connection.execute(
-                "SELECT * FROM handlers WHERE id = %s", (request.handler_id,)
+                select(t.handlers).where(t.handlers.c.id == request.handler_id)
             ).fetchone(),
             "Handler",
         )
         if not handler["can_sign_off"]:
             raise HTTPException(403, "This handler cannot sign off over-limit payouts.")
         row = connection.execute(
-            "INSERT INTO sign_offs (claim_id, handler_id) VALUES (%s, %s) "
-            "ON CONFLICT DO NOTHING RETURNING *",
-            (claim_id, request.handler_id),
+            select(t.sign_offs).where(t.sign_offs.c.claim_id == claim_id)
         ).fetchone()
         if row:
+            if row["handler_id"] != request.handler_id:
+                raise HTTPException(409, "A different handler already signed off.")
+        else:
+            row = connection.execute(
+                t.sign_offs.insert()
+                .values(claim_id=claim_id, handler_id=request.handler_id)
+                .returning(t.sign_offs)
+            ).fetchone()
             connection.execute(
-                "UPDATE claims SET state = 'decided' WHERE id = %s", (claim_id,)
+                t.claims.update()
+                .where(t.claims.c.id == claim_id)
+                .values(state="in_progress")
             )
             activity(
                 connection,
@@ -115,49 +112,40 @@ def sign_off(claim_id: str, request: SignOffInput) -> SignOffRecord:
                 "sign_off",
                 f"{handler['payload']['name']} signed off the approved payout.",
             )
-        else:
-            row = required(
-                connection.execute(
-                    "SELECT * FROM sign_offs WHERE claim_id = %s", (claim_id,)
-                ).fetchone(),
-                "Sign-off",
-            )
-            if row["handler_id"] != request.handler_id:
-                raise HTTPException(409, "A different handler already signed off.")
         return SignOffRecord.model_validate(
-            {**row, "handler_name": handler["payload"]["name"]}
+            {**required(row, "Sign-off"), "handler_name": handler["payload"]["name"]}
         )
 
 
-def pay(claim_id: str, request: PaymentInput) -> PaymentRecord:
-    """Simulate the full approved payment after enforcing handler sign-off."""
+def pay(claim_id: str, request: PaymentInput) -> ClaimDetail:
     with connect() as connection:
         lock_claim(connection, claim_id)
         return pay_in(connection, claim_id, request)
 
 
-def pay_in(
-    connection: Connection, claim_id: str, request: PaymentInput
-) -> PaymentRecord:
-    """Validate and pay while the caller holds the claim lock."""
+def pay_in(connection: Connection, claim_id: str, request: PaymentInput) -> ClaimDetail:
     decision = connection.execute(
-        "SELECT * FROM decisions WHERE claim_id = %s", (claim_id,)
+        select(t.decisions).where(t.decisions.c.claim_id == claim_id)
     ).fetchone()
     if not decision or decision["outcome"] != "approve" or decision["payout"] <= 0:
         raise HTTPException(409, "A positive approved payout is required.")
     if request.amount != decision["payout"]:
         raise HTTPException(409, "Payment must equal the full approved payout.")
     signed = connection.execute(
-        "SELECT * FROM sign_offs WHERE claim_id = %s", (claim_id,)
+        select(t.sign_offs).where(t.sign_offs.c.claim_id == claim_id)
     ).fetchone()
     if decision["payout"] > approval_limit(connection) and not signed:
         raise HTTPException(409, "A handler must sign off before payment.")
-    row = connection.execute(
-        "INSERT INTO payments (claim_id, amount) VALUES (%s, %s) "
-        "ON CONFLICT DO NOTHING RETURNING *",
-        (claim_id, request.amount),
+    paid = connection.execute(
+        select(t.payments).where(t.payments.c.claim_id == claim_id)
     ).fetchone()
-    if row:
+    if not paid:
+        connection.execute(
+            t.payments.insert().values(claim_id=claim_id, amount=request.amount)
+        )
+        connection.execute(
+            t.claims.update().where(t.claims.c.id == claim_id).values(state="decided")
+        )
         activity(
             connection,
             claim_id,
@@ -165,15 +153,10 @@ def pay_in(
             "payment",
             f"Simulated payment recorded: ${request.amount:,.2f}.",
         )
-    else:
-        row = connection.execute(
-            "SELECT * FROM payments WHERE claim_id = %s", (claim_id,)
-        ).fetchone()
-    return PaymentRecord.model_validate(row)
+    return queries.detail_in(connection, claim_id)
 
 
-def pay_scoped(claim_id: str, run_id: UUID, request: PaymentInput) -> PaymentRecord:
-    """Accept agent payment only while its own claim attempt is active."""
+def pay_scoped(claim_id: str, run_id: UUID, request: PaymentInput) -> ClaimDetail:
     with connect() as connection:
         lock_claim(connection, claim_id)
         active_run(connection, claim_id, run_id)

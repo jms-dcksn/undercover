@@ -6,7 +6,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { first, handlers, makeDetail, second } from "../test-data";
+import { handlers, makeDetail, second } from "../test-data";
 import { Activity } from "./Activity";
 import { errorMessage, request } from "./api";
 import { Decision } from "./Decision";
@@ -56,10 +56,10 @@ it("keeps payment unavailable without an eligible handler", () => {
   ).toHaveProperty("disabled", true);
 });
 
-it("simulates an approved unpaid claim and shows backend errors", async () => {
+it("shows backend errors when signing off a held payout", async () => {
   const approved = makeDetail({
-    ...first,
-    state: "decided",
+    ...second,
+    state: "waiting_for_sign_off",
     outcome: "approve",
     payout: "420.00",
     payment_status: "pending",
@@ -73,7 +73,7 @@ it("simulates an approved unpaid claim and shows backend errors", async () => {
     ),
   );
   render(<Decision detail={approved} handlers={handlers} onChange={vi.fn()} />);
-  fireEvent.click(screen.getByRole("button", { name: "Simulate payment" }));
+  fireEvent.click(screen.getByRole("button", { name: "Sign off payout" }));
   expect(await screen.findByRole("alert")).toHaveProperty(
     "textContent",
     "A handler must sign off.",
@@ -89,7 +89,7 @@ it("shows saved sign-off and payment without offering another payment", () => {
   paid.sign_off = { handler_name: "Dana Handler", created_at: "2026-10-19" };
   paid.payment = { amount: "1250.00", created_at: "2026-10-19" };
   render(<Decision detail={paid} handlers={handlers} onChange={vi.fn()} />);
-  expect(screen.getByText("Signed off by Dana Handler.")).toBeDefined();
+  expect(screen.getByText(/Signed off by Dana Handler at/)).toBeDefined();
   expect(
     screen.getByText("Simulated payment recorded: $1,250.00"),
   ).toBeDefined();

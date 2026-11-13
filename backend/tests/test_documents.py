@@ -1,13 +1,15 @@
-import asyncio
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
+from sqlalchemy import select
 
 from agent import main
 from agent.tests.test_agent import StubModel, reply
 from backend import db, documents, manage
+from backend import tables as t
 from backend.main import app
 
 client = TestClient(app)
@@ -73,7 +75,9 @@ def test_reads_scoped_to_active_attempt_and_exact_text(claim_run):
         == 409
     )
     with db.connect() as connection:
-        connection.execute("UPDATE runs SET deadline = now() - interval '1 second'")
+        connection.execute(
+            t.runs.update().values(deadline=datetime.now(UTC) - timedelta(seconds=1))
+        )
     assert (
         client.post(path, json={"document": "manual", "section": 5}).status_code == 409
     )
@@ -135,10 +139,13 @@ def test_reads_scoped_to_active_attempt_and_exact_text(claim_run):
 def test_manual_scenarios_via_http_tools(scenario, claim_run, http_backend):
     section, fact, outcome, amount, reason = scenario
     with db.connect() as connection:
+        row = connection.execute(
+            select(t.claims).where(t.claims.c.id == "TEST-CLAIM")
+        ).fetchone()
         connection.execute(
-            "UPDATE claims SET payload = jsonb_set(payload, '{story}', %s) "
-            "WHERE id = 'TEST-CLAIM'",
-            ('"' + fact + '"',),
+            t.claims.update()
+            .where(t.claims.c.id == "TEST-CLAIM")
+            .values(payload={**row["payload"], "story": fact})
         )
     messages = [
         reply("read_claim", {}, "claim"),
@@ -146,21 +153,18 @@ def test_manual_scenarios_via_http_tools(scenario, claim_run, http_backend):
         reply("search_sections", {"query": "claim"}, "search"),
         reply("read_section", {"document": "manual", "section": section}, "manual"),
         reply("read_section", {"document": "wording", "section": 5}, "wording"),
-        reply(
-            "record_decision",
-            {
-                "outcome": outcome,
-                "payout": amount,
-                "explanation": reason,
-                "policy_section": 5,
-            },
-            "save",
-        ),
         AIMessage(content="Saved"),
     ]
-    asyncio.run(
-        main.arun("TEST-CLAIM", "test-thread", StubModel(responses=[*messages]))
+    model = StubModel(
+        responses=[*messages],
+        decision={
+            "outcome": outcome,
+            "payout": amount,
+            "explanation": reason,
+            "policy_section": 5,
+        },
     )
+    main.run("TEST-CLAIM", "test-thread", model)
     detail = client.get("/api/claims/TEST-CLAIM").json()
     assert detail["decision"]["manual_version"] == "2026.2"
     assert detail["decision"]["outcome"] == outcome

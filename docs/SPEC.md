@@ -31,6 +31,12 @@ Our goal is to handle claims straight through, as accurately as our handlers do.
 - Our handlers' own decisions on these claims are in `data/evals/`. We use them to check the agent's work. The agent must never see them.
 - Amounts are in US dollars.
 
+## Working the queue
+
+The queue agent chooses work from a stored snapshot and to-do list, within any handler-selected claim cap. Each claim has its own saved thread. A restart resumes interrupted work from its latest completed step without adding an attempt. A genuine technical failure retries from fresh state; a second failure leaves the claim for a handler.
+
+An over-limit approval pauses the claim agent for sign-off. Signing off saves the handler and time, shows the claim in progress and wakes the agent to pay automatically. If the agent is unavailable, it resumes the signed-off claim when it next runs. Repeating a saved decision or payment must never create another one.
+
 ## Our records
 
 Everything is in `data/`, described in `data/README.md`: the claims queue, the policies, the customers, the plans, the handlers, the policy wording and the claims manual. The held-out claims in `data/evals/` are for checking the agent later and stay out of the queue.

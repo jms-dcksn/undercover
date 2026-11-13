@@ -1,11 +1,12 @@
 import inspect
 import json
 
-import psycopg
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
+from sqlalchemy.exc import OperationalError
 
 from backend import db, manage
+from backend import tables as t
 from backend.main import app
 
 client = TestClient(app)
@@ -50,7 +51,7 @@ def test_documents_and_reference_data(database):
 def test_missing_records_and_seed(database):
     assert client.get("/api/claims/missing").status_code == 404
     with db.connect() as connection:
-        connection.execute("DELETE FROM settings WHERE key = 'wording'")
+        connection.execute(t.settings.delete().where(t.settings.c.key == "wording"))
     assert client.get("/api/policy-wording").status_code == 503
     assert client.get("/api/files/data/evals/decisions.json").status_code == 404
 
@@ -72,17 +73,11 @@ def test_operation_contracts():
     assert not any("manual" in path or "eval" in path for path in schema["paths"])
 
 
-def test_database_configuration_errors(monkeypatch):
-    monkeypatch.delenv("DATABASE_URL", raising=False)
-    response = client.get("/api/claims")
-    assert response.status_code == 503
-    assert "Set DATABASE_URL" in response.json()["detail"]
-    monkeypatch.setenv("DATABASE_URL", "postgresql://localhost/undercover")
-
+def test_database_configuration_errors(database, monkeypatch):
     def unavailable(*args, **kwargs):
-        raise psycopg.OperationalError("private connection details")
+        raise OperationalError("private connection details", {}, Exception("secret"))
 
-    monkeypatch.setattr(psycopg.Connection, "connect", unavailable)
+    monkeypatch.setattr(db.Connection, "execute", unavailable)
     response = client.get("/api/claims")
     assert response.status_code == 503
     assert "private connection details" not in response.text

@@ -4,21 +4,22 @@ from datetime import UTC, datetime
 from uuid import UUID
 
 from fastapi import HTTPException
+from sqlalchemy import select
 
+from backend import tables as t
 from backend.db import Connection, Row
+from backend.ownership import assert_owner
 
 
-def required(row: Row | None, label: str) -> Row:
-    """Return a record or the API's standard not-found response."""
+def required(row, label: str) -> Row:
     if row is None:
         raise HTTPException(404, f"{label} not found.")
-    return row
+    return dict(row)
 
 
 def setting(connection: Connection, key: str) -> Row:
-    """Read one seeded application setting."""
     row = connection.execute(
-        "SELECT payload FROM settings WHERE key = %s", (key,)
+        select(t.settings.c.payload).where(t.settings.c.key == key)
     ).fetchone()
     if row is None:
         raise HTTPException(503, "Database seed is missing. Run the documented setup.")
@@ -26,10 +27,9 @@ def setting(connection: Connection, key: str) -> Row:
 
 
 def lock_claim(connection: Connection, claim_id: str) -> Row:
-    """Serialize business state changes for one claim."""
     return required(
         connection.execute(
-            "SELECT * FROM claims WHERE id = %s FOR UPDATE", (claim_id,)
+            select(t.claims).where(t.claims.c.id == claim_id).with_for_update()
         ).fetchone(),
         "Claim",
     )
@@ -38,19 +38,18 @@ def lock_claim(connection: Connection, claim_id: str) -> Row:
 def activity(
     connection: Connection, claim_id: str, run_id: UUID | None, kind: str, message: str
 ) -> None:
-    """Record an observable action in the same transaction as its changes."""
     connection.execute(
-        "INSERT INTO activity (claim_id, run_id, kind, message) "
-        "VALUES (%s, %s, %s, %s)",
-        (claim_id, run_id, kind, message),
+        t.activity.insert().values(
+            claim_id=claim_id, run_id=run_id, kind=kind, message=message
+        )
     )
 
 
 def active_run(connection: Connection, claim_id: str, run_id: UUID) -> Row:
-    """Reject writes by expired, completed or replaced claim attempts."""
+    assert_owner(connection, f"claim:{run_id}")
     run = connection.execute(
-        "SELECT * FROM runs WHERE id = %s AND claim_id = %s", (run_id, claim_id)
+        select(t.runs).where(t.runs.c.id == run_id, t.runs.c.claim_id == claim_id)
     ).fetchone()
     if not run or run["state"] != "running" or run["deadline"] <= datetime.now(UTC):
         raise HTTPException(409, "This claim attempt is no longer active.")
-    return run
+    return dict(run)
