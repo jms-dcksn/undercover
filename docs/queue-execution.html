@@ -1,0 +1,1820 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>UnderCover · Queue to durable claim</title>
+    <link rel="icon" href="data:," />
+    <style>
+      :root {
+        --ink: #073b4c;
+        --muted: #4c6872;
+        --bg: #f0f4f5;
+        --green: #06d6a0;
+        --yellow: #ffc145;
+        --coral: #f78c6b;
+        --blue: #118ab2;
+        --pink: #ef476f;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html {
+        scroll-behavior: smooth;
+        scroll-padding-top: 78px;
+      }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--ink);
+        font-family: "Instrument Sans", system-ui, sans-serif;
+        line-height: 1.6;
+      }
+      a {
+        color: #086784;
+        text-underline-offset: 3px;
+      }
+      button {
+        font: inherit;
+        cursor: pointer;
+      }
+      button:focus-visible,
+      a:focus-visible,
+      summary:focus-visible {
+        outline: 3px solid var(--blue);
+        outline-offset: 4px;
+      }
+      header,
+      main,
+      footer {
+        max-width: 1240px;
+        margin: auto;
+        padding: 0 36px;
+      }
+      header {
+        padding-top: 42px;
+      }
+      .eyebrow {
+        font-size: 12px;
+        letter-spacing: 0.14em;
+        text-transform: uppercase;
+        font-weight: 800;
+      }
+      .brand {
+        display: flex;
+        justify-content: space-between;
+        gap: 20px;
+      }
+      .pill {
+        background: #dce8ec;
+        border-radius: 99px;
+        padding: 4px 13px;
+        font-size: 12px;
+        letter-spacing: 0.03em;
+      }
+      h1 {
+        font-size: clamp(36px, 5vw, 62px);
+        line-height: 1.06;
+        letter-spacing: -0.045em;
+        max-width: 900px;
+        margin: 30px 0 20px;
+      }
+      h2 {
+        font-size: 29px;
+        letter-spacing: -0.025em;
+        line-height: 1.2;
+        margin: 0 0 13px;
+      }
+      h3 {
+        font-size: 19px;
+        margin: 0 0 9px;
+      }
+      p {
+        margin: 0 0 15px;
+      }
+      .lede {
+        font-size: 20px;
+        max-width: 900px;
+        color: var(--muted);
+      }
+      nav {
+        position: sticky;
+        top: 0;
+        background: #f0f4f5f5;
+        backdrop-filter: blur(8px);
+        z-index: 2;
+        margin: 26px 0;
+        display: flex;
+        gap: 8px;
+        flex-wrap: wrap;
+        padding: 12px 0;
+      }
+      nav a {
+        font-size: 13px;
+        font-weight: 650;
+        text-decoration: none;
+        padding: 8px 13px;
+        border-radius: 8px;
+        background: white;
+        color: var(--ink);
+      }
+      nav a:hover {
+        background: #cceee5;
+      }
+      section {
+        margin: 0 0 32px;
+        scroll-margin-top: 80px;
+      }
+      .panel {
+        background: white;
+        border-radius: 22px;
+        padding: 30px;
+      }
+      .section-head {
+        display: flex;
+        gap: 18px;
+        align-items: flex-start;
+      }
+      .number {
+        font:
+          700 13px ui-monospace,
+          monospace;
+        background: var(--ink);
+        color: white;
+        flex: none;
+        padding: 7px 10px;
+        border-radius: 8px;
+      }
+      .intro {
+        max-width: 900px;
+        color: var(--muted);
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 16px;
+      }
+      .grid.two {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+      .grid > * {
+        min-width: 0;
+      }
+      .card {
+        border-radius: 15px;
+        padding: 22px;
+        background: #eef4f6;
+      }
+      .card.green {
+        background: #dbf8ef;
+      }
+      .card.yellow {
+        background: #fff2d6;
+      }
+      .card.coral {
+        background: #ffe9e1;
+      }
+      .card p:last-child {
+        margin: 0;
+      }
+      .small,
+      figcaption {
+        font-size: 13px;
+        color: var(--muted);
+      }
+      .label {
+        font-size: 11px;
+        letter-spacing: 0.1em;
+        font-weight: 800;
+        text-transform: uppercase;
+        display: block;
+        margin-bottom: 9px;
+      }
+      .diagram {
+        overflow-x: auto;
+        margin: 15px 0;
+      }
+      .diagram svg {
+        display: block;
+        width: 100%;
+        min-width: 760px;
+        height: auto;
+      }
+      .node rect {
+        fill: #d9f8ef;
+      }
+      .node.blue rect {
+        fill: #e1f1f8;
+      }
+      .node.yellow rect {
+        fill: #fff0ca;
+      }
+      .node.coral rect {
+        fill: #ffe4d9;
+      }
+      .node.neutral rect {
+        fill: #edf1f3;
+      }
+      .node-title,
+      .node-sub,
+      .edge-label,
+      .diagram-note {
+        fill: var(--ink);
+        text-anchor: middle;
+        font-family: inherit;
+      }
+      .node-title {
+        font-size: 17px;
+        font-weight: 750;
+      }
+      .node-sub {
+        font-size: 13px;
+      }
+      .edge {
+        stroke: #365a67;
+        stroke-width: 1.8;
+        fill: none;
+      }
+      .dashed {
+        stroke-dasharray: 6 5;
+      }
+      .edge-label {
+        font-size: 12px;
+        paint-order: stroke;
+        stroke: white;
+        stroke-width: 5px;
+        stroke-linejoin: round;
+      }
+      .boundary {
+        fill: #fafcfc;
+        stroke: #b2c8d0;
+        stroke-width: 1.5;
+        stroke-dasharray: 8 6;
+      }
+      .boundary-label {
+        fill: #55717b;
+        font-size: 12px;
+        letter-spacing: 0.08em;
+        font-weight: 700;
+      }
+      .pause-box {
+        fill: #ffedf1;
+      }
+      .diagram-note {
+        font-size: 14px;
+        text-anchor: start;
+      }
+      .callout {
+        background: #e2f1f7;
+        border-radius: 13px;
+        padding: 18px 22px;
+        margin: 18px 0;
+      }
+      .callout strong {
+        display: block;
+        margin-bottom: 4px;
+      }
+      code,
+      pre,
+      .mono {
+        font-family:
+          "JetBrains Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
+      }
+      p code,
+      li code,
+      td code {
+        font-size: 0.88em;
+        overflow-wrap: anywhere;
+      }
+      pre {
+        margin: 0;
+        background: #04232e;
+        color: #d5e7eb;
+        padding: 20px;
+        font-size: 12px;
+        line-height: 1.8;
+        overflow: auto;
+        border-radius: 0 0 12px 12px;
+        tab-size: 4;
+      }
+      .code-label {
+        overflow-wrap: anywhere;
+        background: #123f4e;
+        color: #dfedf1;
+        padding: 9px 14px;
+        border-radius: 12px 12px 0 0;
+        font-size: 11px;
+        margin-top: 16px;
+        display: flex;
+        justify-content: space-between;
+        gap: 15px;
+        align-items: center;
+      }
+      .copy {
+        flex-shrink: 0;
+        border: 0;
+        background: #285665;
+        color: white;
+        border-radius: 5px;
+        padding: 3px 10px;
+        font-size: 11px;
+      }
+      .copy:hover {
+        background: #356e80;
+      }
+      details {
+        background: #edf3f5;
+        border-radius: 12px;
+        margin-top: 12px;
+        padding: 14px 18px;
+      }
+      summary {
+        cursor: pointer;
+        font:
+          600 13px ui-monospace,
+          monospace;
+        overflow-wrap: anywhere;
+      }
+      details .code-label {
+        margin-top: 14px;
+      }
+      .table-wrap {
+        overflow: auto;
+      }
+      table {
+        border-collapse: collapse;
+        width: 100%;
+        font-size: 13px;
+      }
+      th {
+        text-align: left;
+        font-size: 11px;
+        text-transform: uppercase;
+        letter-spacing: 0.07em;
+        padding: 14px 12px;
+        background: #edf3f5;
+      }
+      td {
+        padding: 13px 12px;
+        vertical-align: top;
+        border-bottom: 1px solid #e4ecef;
+      }
+      td:nth-child(3) {
+        min-width: 270px;
+      }
+      td:last-child {
+        min-width: 250px;
+      }
+      .scenario-controls {
+        display: flex;
+        gap: 8px;
+        flex-wrap: wrap;
+        margin: 20px 0;
+      }
+      .scenario-controls button {
+        border: 0;
+        border-radius: 8px;
+        background: #e6eef1;
+        padding: 9px 14px;
+        color: var(--ink);
+        font-size: 13px;
+      }
+      .scenario-controls button[aria-pressed="true"] {
+        background: var(--ink);
+        color: white;
+      }
+      .steps {
+        counter-reset: step;
+        display: grid;
+        gap: 9px;
+        margin: 0;
+        padding: 0;
+        list-style: none;
+      }
+      .steps li {
+        display: grid;
+        grid-template-columns: 34px 1fr;
+        gap: 12px;
+        align-items: start;
+        background: #f2f6f7;
+        padding: 16px;
+        border-radius: 12px;
+      }
+      .steps li:before {
+        counter-increment: step;
+        content: counter(step, decimal-leading-zero);
+        font:
+          600 12px ui-monospace,
+          monospace;
+        color: #08765e;
+        padding-top: 4px;
+      }
+      .steps strong {
+        display: block;
+        font-size: 14px;
+      }
+      .steps span {
+        display: block;
+        font-size: 13px;
+        color: var(--muted);
+      }
+      .identity {
+        font-size: 12px;
+        overflow-wrap: anywhere;
+      }
+      .legend {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 20px;
+        font-size: 12px;
+        color: var(--muted);
+      }
+      .swatch {
+        display: inline-block;
+        width: 10px;
+        height: 10px;
+        border-radius: 3px;
+        margin-right: 6px;
+      }
+      .source-links {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 10px 22px;
+        font-size: 13px;
+      }
+      footer {
+        padding-top: 8px;
+        padding-bottom: 40px;
+        font-size: 12px;
+        color: var(--muted);
+      }
+      @media (max-width: 800px) {
+        header,
+        main,
+        footer {
+          padding-left: 18px;
+          padding-right: 18px;
+        }
+        .panel {
+          padding: 22px 17px;
+        }
+        .grid,
+        .grid.two {
+          grid-template-columns: minmax(0, 1fr);
+        }
+        .brand {
+          flex-direction: column;
+          gap: 8px;
+          align-items: flex-start;
+        }
+        nav {
+          position: static;
+          gap: 6px;
+        }
+        nav a {
+          padding: 7px 9px;
+        }
+        .lede {
+          font-size: 17px;
+        }
+        h2 {
+          font-size: 25px;
+        }
+        pre {
+          font-size: 11px;
+        }
+        .section-head {
+          gap: 12px;
+        }
+      }
+      @media print {
+        nav,
+        .copy,
+        .scenario-controls {
+          display: none;
+        }
+        header,
+        main,
+        footer {
+          max-width: none;
+          padding: 12px;
+        }
+        .panel {
+          break-inside: avoid;
+          box-shadow: none;
+        }
+        .diagram svg {
+          min-width: 0;
+        }
+        body {
+          background: white;
+        }
+        details {
+          break-inside: avoid;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div class="brand">
+        <div class="eyebrow">UnderCover / Engineering field guide</div>
+        <span class="pill">Durable build · source snapshot 593bbd7</span>
+      </div>
+      <h1>From queue to<br />durable claim.</h1>
+      <p class="lede">
+        One coordinator plans the queue. One saved graph handles each claim. The
+        backend owns admission, decisions and payment rules; the runtime joins
+        the pieces together.
+      </p>
+    </header>
+    <main>
+      <nav aria-label="Sections">
+        <a href="#system">Service boundaries</a><a href="#queue">Queue agent</a
+        ><a href="#graph">Claim graph</a><a href="#walkthrough">Walkthrough</a
+        ><a href="#payloads">Payloads</a><a href="#api">HTTP contracts</a
+        ><a href="#source">Source code</a>
+      </nav>
+      <section class="grid" aria-label="Three responsibilities">
+        <article class="card green">
+          <span class="label">Coordinator</span>
+          <h3>Choose and delegate</h3>
+          <p>
+            The queue model gets summaries and saved tasks. It receives a short
+            result for each claim.
+          </p>
+        </article>
+        <article class="card yellow">
+          <span class="label">Claim graph</span>
+          <h3>Assess, decide, pause, pay</h3>
+          <p>
+            A dedicated thread retains evidence, messages, frozen instructions
+            and the graph cursor.
+          </p>
+        </article>
+        <article class="card coral">
+          <span class="label">Backend</span>
+          <h3>Enforce the workflow</h3>
+          <p>
+            Transactions protect scope, cap slots, immutable decisions, sign-off
+            and unique payments.
+          </p>
+        </article>
+      </section>
+      <section id="system" class="panel">
+        <div class="section-head">
+          <span class="number">01</span>
+          <div>
+            <h2>Where the handoff actually happens</h2>
+            <p class="intro">
+              These are service and code boundaries, not a swarm of independent
+              agent servers. The queue model and claim graph run in the same
+              agent service, outside the business API process.
+            </p>
+          </div>
+        </div>
+        <div class="diagram">
+          <svg
+            viewBox="0 0 1120 620"
+            role="img"
+            aria-label="Queue-to-claim service boundaries"
+          >
+            <title>Queue-to-claim service boundaries</title>
+            <desc>
+              Dashboard starts a stored backend run. Runtime invokes the queue
+              agent. The queue delegates through HTTP. Runtime executes the
+              saved claim attempt. The graph uses backend APIs for business
+              records and a direct saver for checkpoints.
+            </desc>
+            <defs>
+              <marker
+                id="arrow1"
+                viewBox="0 0 10 10"
+                refX="9"
+                refY="5"
+                markerWidth="7"
+                markerHeight="7"
+                orient="auto-start-reverse"
+              >
+                <path d="M 0 0 L 10 5 L 0 10 z" fill="#365a67" />
+              </marker>
+            </defs>
+            <rect
+              class="boundary"
+              x="430"
+              y="22"
+              width="660"
+              height="425"
+              rx="22"
+            />
+            <text class="boundary-label" x="450" y="48">
+              AGENT SERVICE · FASTAPI :8002 · ONE PROCESS
+            </text>
+            <g class="node blue">
+              <rect x="30" y="70" width="260" height="85" rx="14" />
+              <text class="node-title" x="160.0" y="102">Dashboard / CLI</text>
+              <text class="node-sub" x="160.0" y="126">
+                Start or attach to a stored run
+              </text>
+            </g>
+            <g class="node coral">
+              <rect x="30" y="265" width="300" height="105" rx="14" />
+              <text class="node-title" x="180.0" y="297">Backend · :8000</text>
+              <text class="node-sub" x="180.0" y="321">
+                Admission, rules and business writes
+              </text>
+            </g>
+            <g class="node green">
+              <rect x="465" y="80" width="250" height="85" rx="14" />
+              <text class="node-title" x="590.0" y="112">Queue agent</text>
+              <text class="node-sub" x="590.0" y="136">
+                LangChain create_agent
+              </text>
+            </g>
+            <g class="node blue">
+              <rect x="785" y="80" width="270" height="85" rx="14" />
+              <text class="node-title" x="920.0" y="112">Runtime scanner</text>
+              <text class="node-sub" x="920.0" y="136">
+                Leases, recovery and scheduling
+              </text>
+            </g>
+            <g class="node yellow">
+              <rect x="785" y="310" width="270" height="85" rx="14" />
+              <text class="node-title" x="920.0" y="342">
+                Claim agent graph
+              </text>
+              <text class="node-sub" x="920.0" y="366">
+                Synchronous LangGraph per attempt
+              </text>
+            </g>
+            <g class="node neutral">
+              <rect x="435" y="510" width="405" height="85" rx="14" />
+              <text class="node-title" x="637.5" y="542">
+                Supabase Postgres · undercover
+              </text>
+              <text class="node-sub" x="637.5" y="566">
+                Business tables + checkpoint tables
+              </text>
+            </g>
+            <path class="edge" d="M160 155 V265" marker-end="url(#arrow1)" />
+            <text class="edge-label" x="165" y="210">
+              ① POST /api/agent/runs
+            </text>
+            <path
+              class="edge dashed"
+              d="M330 280 H380 V210 H920 V165"
+              marker-end="url(#arrow1)"
+            />
+            <text class="edge-label" x="650" y="201">
+              ② post-commit wake notification
+            </text>
+            <path class="edge" d="M785 123 H715" marker-end="url(#arrow1)" />
+            <text class="edge-label" x="750" y="112">③ invoke</text>
+            <path
+              class="edge"
+              d="M465 123 H375 V318 H330"
+              marker-end="url(#arrow1)"
+            />
+            <text class="edge-label" x="391" y="248">
+              ④ plan / delegate via HTTP
+            </text>
+            <path class="edge" d="M920 165 V310" marker-end="url(#arrow1)" />
+            <text class="edge-label" x="924" y="259">
+              ⑤ run_graph → graph.execute
+            </text>
+            <path class="edge" d="M785 355 H330" marker-end="url(#arrow1)" />
+            <text class="edge-label" x="550" y="341">
+              ⑥ evidence, decision, payment via HTTP
+            </text>
+            <path
+              class="edge"
+              d="M180 370 V470 H535 V510"
+              marker-end="url(#arrow1)"
+            />
+            <text class="edge-label" x="285" y="459">Business writes</text>
+            <path
+              class="edge"
+              d="M920 395 V470 H745 V510"
+              marker-end="url(#arrow1)"
+            />
+            <text class="edge-label" x="917" y="494">Sync checkpoints</text>
+          </svg>
+        </div>
+        <div class="legend">
+          <span
+            ><i class="swatch" style="background: #06d6a0"></i>Coordinator</span
+          ><span
+            ><i class="swatch" style="background: #ffc145"></i>Claim graph</span
+          ><span
+            ><i class="swatch" style="background: #f78c6b"></i>Business
+            authority</span
+          ><span
+            >Solid arrows: calls / data access · Dashed arrows: wake
+            notifications</span
+          >
+        </div>
+        <div class="callout">
+          <strong>work_claim() does not call graph.execute().</strong>It posts
+          to the backend, which stores an attempt and sends a wake notification.
+          The runtime discovers that attempt through
+          <code>GET /api/agent/pending</code>, acquires ownership and calls
+          <code>run_graph()</code> in a worker thread. The queue tool waits over
+          HTTP.
+        </div>
+        <p class="small">
+          Only the claim checkpointer connects directly for checkpoint
+          persistence. Business records are read and changed through backend
+          APIs. The saver also validates execution ownership when writing
+          checkpoints.
+        </p>
+      </section>
+      <section id="queue" class="panel">
+        <div class="section-head">
+          <span class="number">02</span>
+          <div>
+            <h2>The queue agent’s inner loop</h2>
+            <p class="intro">
+              <code>agent/queue.py</code> creates a LangChain agent from stored
+              parent state and backend instructions. Its five tools expose a
+              small planning and delegation interface.
+            </p>
+          </div>
+        </div>
+        <div class="diagram">
+          <svg
+            viewBox="0 0 1080 290"
+            role="img"
+            aria-label="Inside the queue agent"
+          >
+            <title>Inside the queue agent</title>
+            <desc>
+              The model loops over five HTTP tools. work_claim waits for one
+              saved claim attempt and returns a short result. The backend
+              verifies reconciliation before completion.
+            </desc>
+            <defs>
+              <marker
+                id="arrow2"
+                viewBox="0 0 10 10"
+                refX="9"
+                refY="5"
+                markerWidth="7"
+                markerHeight="7"
+                orient="auto-start-reverse"
+              >
+                <path d="M 0 0 L 10 5 L 0 10 z" fill="#365a67" />
+              </marker>
+            </defs>
+            <g class="node neutral">
+              <rect x="30" y="50" width="240" height="85" rx="14" />
+              <text class="node-title" x="150.0" y="82">Read saved parent</text>
+              <text class="node-sub" x="150.0" y="106">
+                Snapshot, tasks, short results
+              </text>
+            </g>
+            <g class="node green">
+              <rect x="345" y="50" width="280" height="85" rx="14" />
+              <text class="node-title" x="485.0" y="82">Coordinator model</text>
+              <text class="node-sub" x="485.0" y="106">
+                Instructions + summary-only context
+              </text>
+            </g>
+            <g class="node blue">
+              <rect x="725" y="50" width="310" height="85" rx="14" />
+              <text class="node-title" x="880.0" y="82">Five queue tools</text>
+              <text class="node-sub" x="880.0" y="106">
+                HTTP wrappers, not child agents
+              </text>
+            </g>
+            <path class="edge" d="M270 92 H345" marker-end="url(#arrow2)" />
+            <path class="edge" d="M625 92 H725" marker-end="url(#arrow2)" />
+            <text class="edge-label" x="672" y="78">tool call</text>
+            <path
+              class="edge"
+              d="M875 135 V210 H485 V135"
+              marker-end="url(#arrow2)"
+            />
+            <text class="edge-label" x="680" y="198">
+              Tool result → next model turn
+            </text>
+            <text class="diagram-note" x="30" y="260">
+              list_queue → write_todos → work_claim (await saved result) →
+              reconcile → complete_run
+            </text>
+          </svg>
+        </div>
+        <div class="grid">
+          <article class="card">
+            <h3>1. Snapshot and plan</h3>
+            <p>
+              <code>list_queue()</code> reads eligible summaries from the
+              original snapshot. <code>write_todos()</code> stores the model’s
+              order and descriptions.
+            </p>
+          </article>
+          <article class="card">
+            <h3>2. Delegate and wait</h3>
+            <p>
+              <code>work_claim(C)</code> admits one planned claim, or reattaches
+              to existing work after a lost response. It polls that same
+              attempt.
+            </p>
+          </article>
+          <article class="card">
+            <h3>3. Reconcile and finish</h3>
+            <p>
+              <code>reconcile()</code> exposes missing work and required
+              retries. <code>complete_run()</code> succeeds only when backend
+              checks pass.
+            </p>
+          </article>
+        </div>
+        <p class="small" style="margin-top: 18px">
+          The diagram shows the intended tool sequence, not a fixed program: the
+          coordinator chooses tool calls. The backend constrains the result.
+          Named-claim runs bypass this queue LLM and use
+          <code>runtime.named()</code>.
+        </p>
+        <div class="callout">
+          <strong>Sequential claim execution</strong>The backend permits one
+          running claim attempt per parent, and the runtime’s
+          <code>asyncio.Lock</code> serializes claim graphs. A graph paused for
+          sign-off releases execution so the coordinator can continue to another
+          claim.
+        </div>
+      </section>
+      <section id="graph" class="panel">
+        <div class="section-head">
+          <span class="number">03</span>
+          <div>
+            <h2>Inside the claim graph</h2>
+            <p class="intro">
+              Five explicit nodes, compiled with a checkpointer. Tool selection
+              and coverage judgment belong to the model. Decision validation,
+              arithmetic and payment controls belong to the backend.
+            </p>
+          </div>
+        </div>
+        <div class="diagram">
+          <svg
+            viewBox="0 0 1100 775"
+            role="img"
+            aria-label="Inside the durable claim graph"
+          >
+            <title>Inside the durable claim graph</title>
+            <desc>
+              Start enters model, tool calls loop through tools, otherwise
+              decide. Rejected decisions return to model. Decline and refer end.
+              Approvals check sign-off and may interrupt. After valid sign-off,
+              pay and end.
+            </desc>
+            <defs>
+              <marker
+                id="arrow3"
+                viewBox="0 0 10 10"
+                refX="9"
+                refY="5"
+                markerWidth="7"
+                markerHeight="7"
+                orient="auto-start-reverse"
+              >
+                <path d="M 0 0 L 10 5 L 0 10 z" fill="#365a67" />
+              </marker>
+            </defs>
+            <g class="node green">
+              <rect x="425" y="60" width="245" height="85" rx="14" />
+              <text class="node-title" x="547.5" y="92">model</text>
+              <text class="node-sub" x="547.5" y="116">
+                Coverage reasoning + tool selection
+              </text>
+            </g>
+            <g class="node blue">
+              <rect x="780" y="60" width="255" height="85" rx="14" />
+              <text class="node-title" x="907.5" y="92">tools</text>
+              <text class="node-sub" x="907.5" y="116">
+                Evidence + payout calculator
+              </text>
+            </g>
+            <g class="node coral">
+              <rect x="425" y="260" width="245" height="85" rx="14" />
+              <text class="node-title" x="547.5" y="292">decide</text>
+              <text class="node-sub" x="547.5" y="316">
+                Structured output → backend decision
+              </text>
+            </g>
+            <g class="node yellow">
+              <rect x="425" y="440" width="245" height="85" rx="14" />
+              <text class="node-title" x="547.5" y="472">approval</text>
+              <text class="node-sub" x="547.5" y="496">
+                Read backend sign-off state
+              </text>
+            </g>
+            <g class="node yellow">
+              <rect x="425" y="610" width="245" height="85" rx="14" />
+              <text class="node-title" x="547.5" y="642">pay</text>
+              <text class="node-sub" x="547.5" y="666">
+                Exact saved payout → backend
+              </text>
+            </g>
+            <g class="node neutral">
+              <rect x="800" y="610" width="235" height="85" rx="14" />
+              <text class="node-title" x="917.5" y="642">END</text>
+              <text class="node-sub" x="917.5" y="666">
+                Finish attempt via backend
+              </text>
+            </g>
+            <text class="diagram-note" x="547" y="28">START</text>
+            <path class="edge" d="M547 32 V60" marker-end="url(#arrow3)" />
+            <path class="edge" d="M670 90 H780" marker-end="url(#arrow3)" />
+            <text class="edge-label" x="724" y="78">tool calls</text>
+            <path
+              class="edge"
+              d="M908 145 V190 H547 V145"
+              marker-end="url(#arrow3)"
+            />
+            <text class="edge-label" x="748" y="179">ToolMessage results</text>
+            <path class="edge" d="M547 190 V260" marker-end="url(#arrow3)" />
+            <text class="edge-label" x="548" y="233">no tool calls</text>
+            <path
+              class="edge"
+              d="M425 302 H285 V103 H425"
+              marker-end="url(#arrow3)"
+            />
+            <text class="edge-label" x="285" y="215">409 / 422: refused</text>
+            <path class="edge" d="M547 345 V440" marker-end="url(#arrow3)" />
+            <text class="edge-label" x="547" y="400">approve</text>
+            <path
+              class="edge"
+              d="M670 302 H1070 V653 H1035"
+              marker-end="url(#arrow3)"
+            />
+            <text class="edge-label" x="935" y="290">decline / refer</text>
+            <path class="edge" d="M547 525 V610" marker-end="url(#arrow3)" />
+            <text class="edge-label" x="547" y="573">
+              eligible / sign-off saved
+            </text>
+            <path class="edge" d="M670 653 H800" marker-end="url(#arrow3)" />
+            <rect
+              class="pause-box"
+              x="25"
+              y="425"
+              width="310"
+              height="120"
+              rx="15"
+            />
+            <text class="node-title" x="180" y="457">
+              interrupt() · durable pause
+            </text>
+            <text class="node-sub" x="180" y="483">
+              Over limit and unsigned → checkpoint
+            </text>
+            <text class="node-sub" x="180" y="507">
+              Handler signs → same thread resumes
+            </text>
+            <path
+              class="edge dashed"
+              d="M425 473 H335"
+              marker-end="url(#arrow3)"
+            />
+            <text class="edge-label" x="376" y="461">waiting</text>
+            <path
+              class="edge dashed"
+              d="M335 513 H385 V511 H425"
+              marker-end="url(#arrow3)"
+            />
+            <text class="edge-label" x="379" y="536">resume</text>
+            <text class="diagram-note" x="40" y="745">
+              Checkpoints save synchronously after graph steps. Every positive
+              approval reaches pay; $0 is a no-op.
+            </text>
+          </svg>
+        </div>
+        <div class="grid two">
+          <article class="card">
+            <h3>What the model can call</h3>
+            <p>
+              <code>read_claim</code>, <code>list_sections</code>,
+              <code>search_sections</code>, <code>read_section</code>,
+              <code>read_company</code> and <code>calculate_payout</code>.
+            </p>
+            <p class="small">
+              These tools retrieve claim evidence and versioned policy/manual
+              text through HTTP. The calculator applies stored policy/plan
+              limits.
+            </p>
+          </article>
+          <article class="card">
+            <h3>What the graph controls</h3>
+            <p>
+              <code>decide</code> requests a structured
+              <code>ClaimDecision</code>, then posts it.
+              <code>approval</code> checks saved sign-off.
+              <code>pay</code> requests the exact positive payout.
+            </p>
+            <p class="small">
+              Sign-off and payment are not model tools. The backend enforces
+              them even when called directly.
+            </p>
+          </article>
+        </div>
+        <p class="small" style="margin-top: 18px">
+          The persisted <code>ClaimState</code> contains <code>messages</code>,
+          <code>claim_id</code>, <code>run_id</code>, <code>instructions</code>,
+          <code>decision</code> and <code>refused</code>. The
+          <code>decision</code> value is the backend’s full claim-detail
+          response.
+        </p>
+      </section>
+      <section id="walkthrough" class="panel">
+        <div class="section-head">
+          <span class="number">04</span>
+          <div>
+            <h2>Follow one queue, then a paused claim</h2>
+            <p class="intro">
+              Illustrative queue: DEMO-001 approves $420; DEMO-002 approves
+              $1,250 and needs sign-off; DEMO-003 refers for missing evidence.
+              These are fictional examples, not live claim outcomes.
+            </p>
+          </div>
+        </div>
+        <div
+          class="scenario-controls"
+          role="group"
+          aria-label="Choose a walkthrough"
+        >
+          <button type="button" data-scenario="queue" aria-pressed="true">
+            Process a three-claim queue</button
+          ><button type="button" data-scenario="signoff" aria-pressed="false">
+            Sign off the held claim</button
+          ><button type="button" data-scenario="restart" aria-pressed="false">
+            Restart during work
+          </button>
+        </div>
+        <div id="scenario" aria-live="polite"></div>
+        <div class="callout">
+          <strong>A completed queue can still have a held claim.</strong>The
+          parent can finish with a task <code>left_for_handler</code>. Signing
+          off later resumes that claim’s existing graph even after its parent
+          completed. The parent’s saved summary describes completion time; claim
+          detail shows the later payment.
+        </div>
+      </section>
+      <section id="payloads" class="panel">
+        <div class="section-head">
+          <span class="number">05</span>
+          <div>
+            <h2>The payloads across the boundary</h2>
+            <p class="intro">
+              Valid request shapes with invented identifiers and evidence.
+              Decision text and section 1 are illustrative; a live request must
+              cite a valid retrieved policy section. Response excerpts omit
+              fields as labeled.
+            </p>
+          </div>
+        </div>
+        <div class="grid two">
+          <article>
+            <h3>Start and plan</h3>
+            <div class="code-label">
+              POST :8000/api/agent/runs · request<button
+                class="copy"
+                type="button"
+              >
+                Copy
+              </button>
+            </div>
+            <pre><code>{
+  &quot;thread_id&quot;: &quot;demo-queue-01&quot;,
+  &quot;claim_limit&quot;: 3,
+  &quot;claim_id&quot;: null
+}</code></pre>
+            <div class="code-label">
+              PUT /api/agent/runs/{P}/tasks · request<button
+                class="copy"
+                type="button"
+              >
+                Copy
+              </button>
+            </div>
+            <pre><code>{
+  &quot;tasks&quot;: [
+    {
+      &quot;claim_id&quot;: &quot;DEMO-001&quot;,
+      &quot;description&quot;: &quot;Assess baggage claim&quot;,
+      &quot;state&quot;: &quot;todo&quot;
+    },
+    {
+      &quot;claim_id&quot;: &quot;DEMO-002&quot;,
+      &quot;description&quot;: &quot;Assess cancellation claim&quot;,
+      &quot;state&quot;: &quot;todo&quot;
+    },
+    {
+      &quot;claim_id&quot;: &quot;DEMO-003&quot;,
+      &quot;description&quot;: &quot;Assess missing evidence&quot;,
+      &quot;state&quot;: &quot;todo&quot;
+    }
+  ]
+}</code></pre>
+          </article>
+          <article>
+            <h3>Delegate and receive the attempt</h3>
+            <div class="code-label">
+              POST /api/agent/runs/{P}/delegate · request<button
+                class="copy"
+                type="button"
+              >
+                Copy
+              </button>
+            </div>
+            <pre><code>{&quot;claim_id&quot;: &quot;DEMO-001&quot;}</code></pre>
+            <div class="code-label">
+              202 · attempt response excerpt (timestamps omitted)<button
+                class="copy"
+                type="button"
+              >
+                Copy
+              </button>
+            </div>
+            <pre><code>{
+  &quot;id&quot;: &quot;20000000-0000-4000-8000-000000000001&quot;,
+  &quot;parent_id&quot;: &quot;10000000-0000-4000-8000-000000000001&quot;,
+  &quot;claim_id&quot;: &quot;DEMO-001&quot;,
+  &quot;thread_id&quot;: &quot;30000000-0000-4000-8000-000000000001&quot;,
+  &quot;state&quot;: &quot;running&quot;
+}</code></pre>
+            <p class="small" style="margin-top: 13px">
+              The response gives the runtime an attempt, not the claim graph’s
+              transcript. Notifications to the agent service carry only the
+              route identifier and an empty JSON object.
+            </p>
+          </article>
+        </div>
+        <div class="grid two" style="margin-top: 24px">
+          <article>
+            <h3>Record a structured decision</h3>
+            <div class="code-label">
+              POST /api/claims/DEMO-001/decision · illustrative request<button
+                class="copy"
+                type="button"
+              >
+                Copy
+              </button>
+            </div>
+            <pre><code>{
+  &quot;run_id&quot;: &quot;20000000-0000-4000-8000-000000000001&quot;,
+  &quot;outcome&quot;: &quot;approve&quot;,
+  &quot;payout&quot;: &quot;420.00&quot;,
+  &quot;explanation&quot;: &quot;The reported loss is covered by the cited section in this fictional example. Applying the policy limits and deductible gives a payout of $420.00.&quot;,
+  &quot;policy_section&quot;: 1
+}</code></pre>
+          </article>
+          <article>
+            <h3>Pay through the scoped endpoint</h3>
+            <div class="code-label">
+              POST /api/claims/DEMO-001/runs/{A}/payment · request<button
+                class="copy"
+                type="button"
+              >
+                Copy
+              </button>
+            </div>
+            <pre><code>{&quot;amount&quot;: &quot;420.00&quot;}</code></pre>
+            <p class="small" style="margin-top: 13px">
+              The backend returns full claim detail from decision/payment
+              operations. An over-limit approval first requires
+              <code>POST /api/claims/DEMO-002/sign-off</code> with
+              <code>{"handler_id":"HND-01"}</code>, provided that handler is
+              eligible.
+            </p>
+            <p class="small">
+              Runtime completion posts <code>{"error":null}</code> to
+              <code>/api/claims/{C}/runs/{A}/finish</code>. A graph interrupt is
+              recorded as paused, rather than a failed claim.
+            </p>
+          </article>
+        </div>
+        <details>
+          <summary>Keep the four identifiers separate</summary>
+          <div class="identity">
+            <p>
+              <strong>C — claim:</strong> <code>DEMO-001</code>, the stable
+              business identifier.
+            </p>
+            <p>
+              <strong>P — parent:</strong>
+              <code>10000000-0000-4000-8000-000000000001</code>, the queue run,
+              scope and cap.
+            </p>
+            <p>
+              <strong>A — attempt:</strong>
+              <code>20000000-0000-4000-8000-000000000001</code>, a particular
+              execution attempt; used as <code>run_id</code> in graph state and
+              decision payloads.
+            </p>
+            <p>
+              <strong>T — graph thread:</strong>
+              <code>30000000-0000-4000-8000-000000000001</code>, the checkpoint
+              key for this attempt.
+            </p>
+            <p>
+              The parent’s client-supplied <code>thread_id</code> is
+              <code>demo-queue-01</code>. Each new claim attempt gets its own
+              backend-generated graph thread.
+            </p>
+          </div>
+        </details>
+      </section>
+      <section id="api" class="panel">
+        <div class="section-head">
+          <span class="number">06</span>
+          <div>
+            <h2>The HTTP interactions</h2>
+            <p class="intro">
+              <code>P</code> = parent UUID; <code>A</code> = attempt UUID;
+              <code>C</code> = claim ID. Backend origin is <code>:8000</code>;
+              agent-service origin is <code>:8002</code>. Paths alone are shown
+              below.
+            </p>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Caller</th>
+                <th>Destination</th>
+                <th>Method and path</th>
+                <th>Purpose</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Dashboard / CLI</td>
+                <td>Backend</td>
+                <td><code>POST /api/agent/runs</code></td>
+                <td>Store or attach to parent scope; 202.</td>
+              </tr>
+              <tr>
+                <td>Backend</td>
+                <td>Agent service</td>
+                <td><code>POST /runs/{P}/start</code></td>
+                <td>After commit, body {}. Wake scanner; 202.</td>
+              </tr>
+              <tr>
+                <td>Runtime</td>
+                <td>Backend</td>
+                <td><code>GET /api/agent/pending</code></td>
+                <td>
+                  Discover attempts and running parents every 0.5 s; resume
+                  attempts first.
+                </td>
+              </tr>
+              <tr>
+                <td>Runtime</td>
+                <td>Backend</td>
+                <td><code>POST /api/agent/lease</code></td>
+                <td>
+                  Acquire / renew parent:P or claim:A ownership. Release through
+                  /api/agent/release.
+                </td>
+              </tr>
+              <tr>
+                <td>Queue agent</td>
+                <td>Backend</td>
+                <td><code>GET /api/agent/runs/{P}</code></td>
+                <td>
+                  Read saved tasks/results; GET /api/agent/instructions loads
+                  queue instructions.
+                </td>
+              </tr>
+              <tr>
+                <td>list_queue</td>
+                <td>Backend</td>
+                <td><code>GET /api/agent/runs/{P}/claims</code></td>
+                <td>Summary-only claims in the original snapshot.</td>
+              </tr>
+              <tr>
+                <td>write_todos</td>
+                <td>Backend</td>
+                <td><code>PUT /api/agent/runs/{P}/tasks</code></td>
+                <td>Persist ordered claim_id, description, state tasks.</td>
+              </tr>
+              <tr>
+                <td>work_claim</td>
+                <td>Backend</td>
+                <td><code>POST /api/agent/runs/{P}/delegate</code></td>
+                <td>
+                  Reserve distinct cap slot, fresh attempt A and graph thread T;
+                  202.
+                </td>
+              </tr>
+              <tr>
+                <td>Backend</td>
+                <td>Agent service</td>
+                <td><code>POST /claims/{C}/resume</code></td>
+                <td>
+                  After delegation or sign-off commits, body {}. Wake scanner;
+                  202.
+                </td>
+              </tr>
+              <tr>
+                <td>work_claim</td>
+                <td>Backend</td>
+                <td><code>GET /api/claims/{C}/run</code></td>
+                <td>
+                  Poll every 0.2 s; when not running, read saved short result
+                  from parent.
+                </td>
+              </tr>
+              <tr>
+                <td>Claim graph tools</td>
+                <td>Backend</td>
+                <td><code>GET /api/claims/{C}</code></td>
+                <td>
+                  Full claim, policy, plan, customer history and saved outcome.
+                </td>
+              </tr>
+              <tr>
+                <td>Claim graph tools</td>
+                <td>Backend</td>
+                <td><code>GET /api/documents/{document}/sections</code></td>
+                <td>Headings; POST /api/documents/search finds snippets.</td>
+              </tr>
+              <tr>
+                <td>read_section</td>
+                <td>Backend</td>
+                <td><code>POST /api/claims/{C}/runs/{A}/sections</code></td>
+                <td>Fetch and persist the exact versioned section read.</td>
+              </tr>
+              <tr>
+                <td>calculate_payout</td>
+                <td>Backend</td>
+                <td><code>POST /api/claims/{C}/payout-calculation</code></td>
+                <td>
+                  Deterministic policy/plan arithmetic; model judges coverage.
+                </td>
+              </tr>
+              <tr>
+                <td>Claim graph</td>
+                <td>Backend</td>
+                <td><code>POST /api/claims/{C}/runs/{A}/model-call</code></td>
+                <td>
+                  Reserve a provider call before model / structured-output /
+                  retry invocation.
+                </td>
+              </tr>
+              <tr>
+                <td>decide node</td>
+                <td>Backend</td>
+                <td><code>POST /api/claims/{C}/decision</code></td>
+                <td>
+                  Record immutable decision; backend validates policy reference
+                  and money.
+                </td>
+              </tr>
+              <tr>
+                <td>Handler dashboard</td>
+                <td>Backend</td>
+                <td><code>POST /api/claims/{C}/sign-off</code></td>
+                <td>
+                  Save eligible handler and time; notify service after commit.
+                </td>
+              </tr>
+              <tr>
+                <td>pay node</td>
+                <td>Backend</td>
+                <td><code>POST /api/claims/{C}/runs/{A}/payment</code></td>
+                <td>
+                  Exact approved amount; backend enforces sign-off and unique
+                  payment.
+                </td>
+              </tr>
+              <tr>
+                <td>Runtime</td>
+                <td>Backend</td>
+                <td><code>POST /api/claims/{C}/runs/{A}/finish</code></td>
+                <td>
+                  Record pause, completion or genuine failure, with short task
+                  result.
+                </td>
+              </tr>
+              <tr>
+                <td>reconcile / complete_run</td>
+                <td>Backend</td>
+                <td><code>GET /api/agent/runs/{P}/reconciliation</code></td>
+                <td>
+                  Then POST /api/agent/runs/{P}/complete verifies work and saves
+                  summary.
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="small" style="margin-top: 18px">
+          Runtime-owned operations propagate
+          <code>X-Execution-Token</code> through the HTTP client. Tool activity
+          is also posted to <code>/api/claims/{C}/runs/{A}/activity</code>. The
+          dashboard polls saved queue, claim and activity state; it does not
+          subscribe to model-to-model messages.
+        </p>
+      </section>
+      <section class="panel">
+        <div class="section-head">
+          <span class="number">07</span>
+          <div>
+            <h2>What survives interruption</h2>
+            <p class="intro">
+              Supabase stores two kinds of durable state in the same private
+              schema. They have different owners and recovery paths.
+            </p>
+          </div>
+        </div>
+        <div class="grid two">
+          <article class="card green">
+            <h3>Queue: reconstruct the conversation</h3>
+            <p>
+              Backend tables retain the snapshot, cap, tasks, admissions and
+              short results. After restart the coordinator creates a fresh model
+              conversation from those records.
+            </p>
+            <p class="small">
+              The queue agent’s model conversation itself is not checkpointed.
+              Retrying an admitted claim does not consume another distinct cap
+              slot.
+            </p>
+          </article>
+          <article class="card yellow">
+            <h3>Claim: resume the saved cursor</h3>
+            <p>
+              The checkpoint saver retains graph state under the same attempt
+              thread. An interrupt resumes with
+              <code>Command(resume=True)</code>; an interrupted active graph
+              continues from its saved cursor.
+            </p>
+            <p class="small">
+              A process interruption preserves attempt, failures and cap slot.
+              An identical committed decision or payment replay returns the
+              existing result.
+            </p>
+          </article>
+        </div>
+        <div class="grid" style="margin-top: 16px">
+          <article class="card">
+            <h3>Ownership</h3>
+            <p class="small">
+              Parent and claim leases expire after 5 seconds and renew every
+              second. Business and checkpoint writes validate ownership to fence
+              stale execution.
+            </p>
+          </article>
+          <article class="card">
+            <h3>Bounds</h3>
+            <p class="small">
+              Each claim has 120 seconds of active work and at most 30 reserved
+              provider calls. Human waiting is excluded. The queue has a stored
+              scope-based budget.
+            </p>
+          </article>
+          <article class="card">
+            <h3>Real failures</h3>
+            <p class="small">
+              A pre-decision error allows a fresh attempt; after two failures
+              the claim needs a handler. A saved decision is retained after
+              later errors. The coordinator has one fresh retry.
+            </p>
+          </article>
+        </div>
+      </section>
+      <section id="source" class="panel">
+        <div class="section-head">
+          <span class="number">08</span>
+          <div>
+            <h2>The code behind the arrows</h2>
+            <p class="intro">
+              Exact excerpts from this checkout’s durable implementation. Expand
+              a file to inspect the handoff or copy a snippet. File links
+              resolve relative to this HTML when opened from the repository.
+            </p>
+          </div>
+        </div>
+        <details>
+          <summary>agent/queue.py · lines 29–35</summary>
+          <div class="code-label">
+            Python · exact source excerpt<button class="copy" type="button">
+              Copy
+            </button>
+          </div>
+          <pre><code>agent = create_agent(
+            llm or config.model(),
+            middleware=[middleware()],
+            tools=queue_tools(client, str(run_id)),
+            system_prompt=instructions.json()[&quot;queue&quot;],
+            name=&quot;queue-agent&quot;,
+        )</code></pre>
+        </details>
+        <details>
+          <summary>agent/queue_tools.py · lines 80–93</summary>
+          <div class="code-label">
+            Python · exact source excerpt<button class="copy" type="button">
+              Copy
+            </button>
+          </div>
+          <pre><code>@tool
+    async def work_claim(claim_id: str) -&gt; str:
+        &quot;&quot;&quot;Delegate a planned claim to a fresh helper; return its saved short result.&quot;&quot;&quot;
+        existing = await existing_attempt(client, path, claim_id)
+        if existing:
+            return await wait_for_attempt(client, path, existing)
+        response = await client.post(path + &quot;/delegate&quot;, json={&quot;claim_id&quot;: claim_id})
+        if response.is_error:
+            return json.dumps(
+                {&quot;status&quot;: response.status_code, &quot;error&quot;: response.json()}
+            )
+        attempt = response.json()
+        return await wait_for_attempt(client, path, attempt)</code></pre>
+        </details>
+        <details>
+          <summary>agent/runtime.py · lines 55–57</summary>
+          <div class="code-label">
+            Python · exact source excerpt<button class="copy" type="button">
+              Copy
+            </button>
+          </div>
+          <pre><code>def run_graph(attempt: dict, token: str) -&gt; bool:
+    with checkpoints.saver(f&quot;claim:{attempt[&#x27;id&#x27;]}&quot;, token) as saver:
+        return graph.execute(attempt, saver, token=token)</code></pre>
+        </details>
+        <details>
+          <summary>agent/runtime.py · lines 60–77</summary>
+          <div class="code-label">
+            Python · exact source excerpt<button class="copy" type="button">
+              Copy
+            </button>
+          </div>
+          <pre><code>async def claim(attempt: dict):
+    async def execute(token):
+        error = None
+        try:
+            await asyncio.to_thread(run_graph, attempt, token)
+        except Exception as exception:
+            logger.exception(&quot;Claim %s failed&quot;, attempt[&quot;claim_id&quot;])
+            error = (
+                f&quot;Agent run failed ({type(exception).__name__}). Check the server log.&quot;
+            )
+        async with http.backend() as client:
+            response = await client.post(
+                f&quot;/api/claims/{attempt[&#x27;claim_id&#x27;]}/runs/{attempt[&#x27;id&#x27;]}/finish&quot;,
+                json={&quot;error&quot;: error},
+            )
+            response.raise_for_status()
+
+    await leased(f&quot;claim:{attempt[&#x27;id&#x27;]}&quot;, execute)</code></pre>
+        </details>
+        <details>
+          <summary>agent/graph.py · lines 96–110</summary>
+          <div class="code-label">
+            Python · exact source excerpt<button class="copy" type="button">
+              Copy
+            </button>
+          </div>
+          <pre><code>    def approval(self, state: ClaimState):
+        response = self.client.get(self.path)
+        response.raise_for_status()
+        detail = response.json()
+        while detail[&quot;summary&quot;][&quot;state&quot;] == &quot;waiting_for_sign_off&quot;:
+            interrupt(
+                {
+                    &quot;claim_id&quot;: self.attempt[&quot;claim_id&quot;],
+                    &quot;payout&quot;: detail[&quot;decision&quot;][&quot;payout&quot;],
+                }
+            )
+            response = self.client.get(self.path)
+            response.raise_for_status()
+            detail = response.json()
+        return {}</code></pre>
+        </details>
+        <details>
+          <summary>agent/graph.py · lines 141–155</summary>
+          <div class="code-label">
+            Python · exact source excerpt<button class="copy" type="button">
+              Copy
+            </button>
+          </div>
+          <pre><code>def build(client, attempt: dict, checkpointer, llm=None):
+    nodes = ClaimNodes(client, attempt, llm)
+    builder = StateGraph(ClaimState)
+    builder.add_node(&quot;model&quot;, nodes.model_node)
+    builder.add_node(&quot;tools&quot;, ToolNode(nodes.tools, handle_tool_errors=True))
+    builder.add_node(&quot;decide&quot;, nodes.decide)
+    builder.add_node(&quot;approval&quot;, nodes.approval)
+    builder.add_node(&quot;pay&quot;, nodes.pay)
+    builder.add_edge(START, &quot;model&quot;)
+    builder.add_conditional_edges(&quot;model&quot;, after_model, [&quot;tools&quot;, &quot;decide&quot;])
+    builder.add_edge(&quot;tools&quot;, &quot;model&quot;)
+    builder.add_conditional_edges(&quot;decide&quot;, after_decide, [&quot;model&quot;, &quot;approval&quot;, END])
+    builder.add_edge(&quot;approval&quot;, &quot;pay&quot;)
+    builder.add_edge(&quot;pay&quot;, END)
+    return builder.compile(checkpointer=checkpointer, name=&quot;claim-agent&quot;)</code></pre>
+        </details>
+        <details>
+          <summary>agent/graph.py · lines 162–171</summary>
+          <div class="code-label">
+            Python · exact source excerpt<button class="copy" type="button">
+              Copy
+            </button>
+          </div>
+          <pre><code>graph_config: RunnableConfig = {
+            &quot;configurable&quot;: {&quot;thread_id&quot;: attempt[&quot;thread_id&quot;]},
+            &quot;recursion_limit&quot;: 150,
+        }
+        value: ClaimState | Command | None
+        saved = graph.get_state(graph_config)
+        if saved.values:
+            value = Command(resume=True) if saved.interrupts else None
+            if not saved.next and not saved.interrupts:
+                return True</code></pre>
+        </details>
+        <details>
+          <summary>agent/graph.py · lines 192–194</summary>
+          <div class="code-label">
+            Python · exact source excerpt<button class="copy" type="button">
+              Copy
+            </button>
+          </div>
+          <pre><code>graph_config[&quot;callbacks&quot;] = telemetry.callbacks()
+            graph.invoke(value, graph_config, durability=&quot;sync&quot;)
+        telemetry.flush()</code></pre>
+        </details>
+        <div class="source-links" style="margin-top: 22px">
+          <a href="../agent/queue.py">Queue model</a
+          ><a href="../agent/queue_tools.py">Queue HTTP tools</a
+          ><a href="../agent/runtime.py">Runtime and recovery</a
+          ><a href="../agent/graph.py">Graph nodes and edges</a
+          ><a href="../agent/tools.py">Claim tools</a
+          ><a href="../backend/main.py">API routes</a
+          ><a href="../backend/queue_runs.py">Admission and reconciliation</a
+          ><a href="../backend/actions.py">Decision and payment rules</a
+          ><a href="../agent/checkpoints.py">Checkpoint persistence</a>
+        </div>
+        <details>
+          <summary>Mermaid source · copy into a Mermaid renderer</summary>
+          <div class="code-label">
+            Mermaid · service flow and graph edges<button
+              class="copy"
+              type="button"
+            >
+              Copy
+            </button>
+          </div>
+          <pre><code>flowchart TD
+  UI[Dashboard / CLI] --&gt;|POST /api/agent/runs| B[Backend: save parent]
+  B -.-&gt;|post-commit wake| R[Agent runtime]
+  R --&gt;|GET pending + lease| B
+  R --&gt; Q[Queue agent: create_agent]
+  Q --&gt;|list_queue / write_todos| B
+  Q --&gt;|work_claim: POST delegate| B
+  B -.-&gt;|post-commit resume notification| R
+  R --&gt;|run_graph: saved attempt| M[Claim graph: model]
+  M --&gt;|tool calls| Tools[HTTP claim tools]
+  Tools --&gt; M
+  M --&gt;|no tool calls| D[decide]
+  D --&gt;|409 / 422| M
+  D --&gt;|decline / refer| E[END]
+  D --&gt;|approve| Approval[approval]
+  Approval -.-&gt;|unsigned over-limit| I[interrupt: save checkpoint]
+  I -.-&gt;|handler signs; same thread resumes| Approval
+  Approval --&gt; Pay[pay]
+  Pay --&gt; E
+  E --&gt;|runtime finish API| B
+  Q --&gt;|reconcile / complete_run| B</code></pre>
+        </details>
+      </section>
+    </main>
+    <footer>
+      Built from the current source, not the earlier pilot plan. Requirements:
+      <a href="DURABLE.md">DURABLE.md</a> · Implementation:
+      <a href="PLAN_DURABLE.md">PLAN_DURABLE.md</a> · Operations:
+      <a href="STATUS.md">STATUS.md</a>.<br />Standalone HTML with inline SVG
+      and local interaction. No external scripts, font downloads, API calls or
+      credentials.
+    </footer>
+    <script>
+      const scenarios = {
+        queue: [
+          [
+            "Start the parent",
+            "Dashboard → backend: POST /api/agent/runs with claim_limit: 3. The backend snapshots eligible claims, then notifies the agent service after commit.",
+          ],
+          [
+            "Plan the queue",
+            "Runtime leases the parent and calls queue.arun(). The coordinator reads summaries and writes the three ordered tasks.",
+          ],
+          [
+            "Work DEMO-001",
+            "work_claim posts /delegate. Backend saves attempt A and thread T; runtime picks them up, leases A and invokes the graph in a worker thread.",
+          ],
+          [
+            "Return a short result",
+            "Graph reads evidence, records approve $420, passes approval and requests payment. Runtime posts /finish; queue polling retrieves the saved task result.",
+          ],
+          [
+            "Pause DEMO-002 and continue",
+            "The $1,250 approval reaches interrupt(). Runtime records paused / left_for_handler. No worker stays blocked waiting for a handler. The queue can delegate DEMO-003.",
+          ],
+          [
+            "Reconcile and complete",
+            "DEMO-003 records refer with $0 and ends. reconcile checks missing claims, retries and slots; complete_run saves the backend’s authoritative summary.",
+          ],
+        ],
+        signoff: [
+          [
+            "Save the handler action",
+            "Dashboard → backend: POST /api/claims/DEMO-002/sign-off. The backend validates the handler and saves the sign-off and time. This operation does not pay.",
+          ],
+          [
+            "Wake recovery",
+            "After commit, backend → agent service: POST /claims/DEMO-002/resume with {}. A missed notification is recovered by the regular pending-work scan.",
+          ],
+          [
+            "Resume the existing graph",
+            "Runtime leases the same attempt, opens its checkpoint saver and executes with the same thread. graph.execute uses Command(resume=True).",
+          ],
+          [
+            "Recheck and pay",
+            "The approval node rereads authoritative backend state. The pay node posts the exact $1,250 saved payout; the backend checks sign-off again and enforces one payment.",
+          ],
+          [
+            "Persist completion",
+            "Runtime posts /finish and dashboard polling shows payment. The original completed queue summary remains a record of its earlier completion.",
+          ],
+        ],
+        restart: [
+          [
+            "Execution stops",
+            "A process dies after a durable graph step. The business attempt and graph checkpoint remain in Supabase. The lease eventually expires.",
+          ],
+          [
+            "Discover pending work",
+            "On startup, Runtime.watch scans GET /api/agent/pending. Saved attempts are scheduled before running parents.",
+          ],
+          [
+            "Acquire new ownership",
+            "A fresh execution token acquires the claim lease. Stale executors cannot keep writing business or checkpoint state.",
+          ],
+          [
+            "Continue the same attempt",
+            "The graph loads the same thread, continuing its saved cursor. A saved decision is reused; identical decision/payment replay does not repeat the business action.",
+          ],
+          [
+            "Rebuild the coordinator if needed",
+            "The queue gets a new conversation from stored tasks and results. work_claim reattaches to an admitted in-progress attempt rather than inventing another.",
+          ],
+        ],
+      };
+      function renderScenario(name) {
+        const area = document.getElementById("scenario");
+        const list = document.createElement("ol");
+        list.className = "steps";
+        for (const [title, body] of scenarios[name]) {
+          const item = document.createElement("li");
+          const wrap = document.createElement("div");
+          const strong = document.createElement("strong");
+          strong.textContent = title;
+          const span = document.createElement("span");
+          span.textContent = body;
+          wrap.append(strong, span);
+          item.append(wrap);
+          list.append(item);
+        }
+        area.replaceChildren(list);
+        for (const button of document.querySelectorAll("[data-scenario]"))
+          button.setAttribute(
+            "aria-pressed",
+            String(button.dataset.scenario === name),
+          );
+      }
+      for (const button of document.querySelectorAll("[data-scenario]"))
+        button.addEventListener("click", () =>
+          renderScenario(button.dataset.scenario),
+        );
+      renderScenario("queue");
+      for (const button of document.querySelectorAll(".copy"))
+        button.addEventListener("click", async () => {
+          const content = button.parentElement.nextElementSibling.textContent;
+          try {
+            await navigator.clipboard.writeText(content);
+            button.textContent = "Copied";
+            setTimeout(() => (button.textContent = "Copy"), 1500);
+          } catch {
+            const range = document.createRange();
+            range.selectNodeContents(button.parentElement.nextElementSibling);
+            const selection = window.getSelection();
+            selection.removeAllRanges();
+            selection.addRange(range);
+            button.textContent = "Selected";
+            setTimeout(() => (button.textContent = "Copy"), 1500);
+          }
+        });
+    </script>
+  </body>
+</html>

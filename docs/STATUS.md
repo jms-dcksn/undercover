@@ -53,6 +53,8 @@ Execution leases expire after five seconds and renew each second. Backend writes
 
 ## Code boundaries and APIs
 
+Open [the queue execution walkthrough](queue-execution.html) in a browser for service and graph diagrams, example payloads, HTTP contracts and source excerpts. It is standalone HTML with queue, sign-off and restart walkthroughs; no running services are needed.
+
 - `backend/tables.py` and `db.py` own portable tables/connections. `records.py`, `actions.py`, `runs.py`, `queue_runs.py`, `execution.py` and `ownership.py` own transactional business/run state, budgets and fencing. `checkpoint_cleanup.py` owns explicit reset cleanup. `backend/main.py` wires routes; `agent_client.py` sends notifications and imports no agent code.
 - `agent/config.py` owns model/backend configuration; `http.py` owns transport and observable tool calls; `tools.py` defines claim tools. `graph.py` owns claim nodes/edges, `checkpoints.py` owns saver pools/fencing, and `runtime.py` owns execution/recovery. `service.py`, `main.py` and `__main__.py` compose entry points. The queue conversation remains in `queue.py` with HTTP-only tools in `queue_tools.py`.
 - `payout_models.py` shares typed payout HTTP/tool contracts without importing either product package. `telemetry.py` owns optional tracing and masking without business state. Dashboard `api.ts` owns HTTP and `useResource.ts` owns polling; components render the workflow.
