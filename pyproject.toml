@@ -57,6 +57,8 @@ server = [
 [tool.ruff]
 include = ["backend/**/*.py", "agent/**/*.py", "e2e/**/*.py", "telemetry.py", "payout_models.py"]
 
+extend-exclude = ["community_contributions"]
+
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "SIM", "UP", "PL", "S", "PT", "FAST", "C90", "PLR1702"]
 preview = true
